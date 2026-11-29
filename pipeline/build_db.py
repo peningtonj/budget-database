@@ -30,6 +30,7 @@ from collections import defaultdict
 from parse_pbs import parse_workbook, norm
 from patches import apply_patches
 from patches.agency_name_overrides import OVERRIDES as AGENCY_NAME_OVERRIDES
+from patches.program_name_overrides import OVERRIDES as PROGRAM_NAME_OVERRIDES
 from portfolio_aliases import canon_portfolio
 
 # Repo root (this file lives in pipeline/). data/, programs.db and
@@ -79,6 +80,9 @@ AGENCY_STRIP = re.compile(
                                            # spelling rather than left dangling as
                                            # "Satement AFP".
     | \bpaes\b                            # MYEFO filenames: "<Agency> PAES 2024-25.xlsx"
+    | \(w\.?\s*corrigendum\)               # 2026-27 Budget: "2026-27 PBS NDIA (w.
+                                           # Corrigendum).xlsx" -- a reissue note, not
+                                           # part of the agency's name.
     """)
 # Health and Aged Care's own files for the 2022-23 October Budget are named
 # as an internal routing note to Finance -- "For Finance - NHMRC 2022-23
@@ -119,7 +123,12 @@ def clean_agency(filename):
 # for any agency whose only alias row came from one of these two editions
 # -- e.g. the Aged Care Quality and Safety Commission's sole alias row is
 # from 2022-23 March Budget, so it never matched a "Health" filter.
-PORTFOLIO_YEAR_PREFIX = re.compile(r"^\d{4}[-–]\d{2}\s+pbs\s+", re.I)
+#
+# The 2020-21 and 2021-22 MYEFO folders use the same convention with "PAES"
+# ("2020-21 PAES Defence"). Those raw strings matched no entry in the
+# backend's portfolio variants, so every row from those two editions was
+# invisible to a portfolio filter.
+PORTFOLIO_YEAR_PREFIX = re.compile(r"^\d{4}[-–]\d{2}\s+(?:pbs|paes)\s+", re.I)
 
 
 def clean_portfolio(name):
@@ -134,11 +143,38 @@ def budget_year(edition):
 _EXTS = ("*.xlsx", "*.XLSX", "*.xls", "*.xlsm", "*.xlsb")
 
 
+# Source workbooks that duplicate another file and must not be ingested,
+# relative to data/pbs. Each is a second copy of an agency's workbook
+# whose tables and figures match the kept copy exactly (confirmed by
+# comparing every parsed program row); ingesting both counted that
+# agency twice in any total, and a misfiled copy also attributed it to
+# the wrong portfolio.
+EXCLUDED_SOURCE_FILES = {
+    # The official 2022-23 PAES zip ships Health portfolio's ACQSC, ADHA
+    # and Health workbooks under both Health/ and, misfiled, Finance/.
+    "MYEFO/2022-23 MYEFO/Finance/2022-23 PAES - ACQSC.xlsx",
+    "MYEFO/2022-23 MYEFO/Finance/2022-23 PAES - ADHA.xlsx",
+    "MYEFO/2022-23 MYEFO/Finance/2022-23 PAES - Health.xlsx",
+    # Same for ARPANSA (Health portfolio) in the 2022-23 March Budget.
+    "Budget/2022-23 March Budget/2022-23 PBS Finance/2022-23 PBS Aust Radiation Protection and Nuclear Safety Agency.xlsx",
+    # A second version of "2017-18 PBS - Agriculture tables.xlsx" with
+    # the table titles stripped -- identical figures.
+    "Budget/2017-18 Budget/Agriculture and Water Resources/2017-18 PBS - Agriculture  without titles.xlsx",
+}
+_PBS_ROOT = os.path.join(ROOT, "data/pbs")
+
+
+def is_excluded_source(path):
+    return os.path.relpath(path, _PBS_ROOT) in EXCLUDED_SOURCE_FILES
+
+
 def _glob_workbooks(directory):
     files = []
     for pat in _EXTS:
         files += glob.glob(os.path.join(directory, pat))
-    return sorted(f for f in set(files) if not os.path.basename(f).startswith(("~$", ".")))
+    return sorted(f for f in set(files)
+                  if not os.path.basename(f).startswith(("~$", "."))
+                  and not is_excluded_source(f))
 
 
 # 2017-18 MYEFO's own flat layout (see _myefo_portfolio_fallback_index)
@@ -537,9 +573,18 @@ def main(only=None):
         # silently inserting both would corrupt any aggregate/sum query.
         seen = {}
         for r in recs:
-            key = (r["outcome_number"], r["program_number"], r["fiscal_year"],
-                   r["estimate_type"])
+            # A patch can attribute some of a workbook's records to a
+            # different agency than its filename says (one Budget's Defence
+            # workbook also carries ASD's and DHA's tables) -- see
+            # patches/defence_2018_19_budget_asd_dha.py.
+            rec_agency = r.get("agency") or agency
+            key = (rec_agency, r["outcome_number"], r["program_number"],
+                   r["fiscal_year"], r["estimate_type"])
             if key in seen:
+                if r.get("supplementary"):
+                    # Expected overlap, not a source defect -- see
+                    # parse_workbook()'s cost-summary note.
+                    continue
                 if seen[key] != r["amount_thousands"]:
                     conflicts.append((rel, key, seen[key], r["amount_thousands"]))
                 continue
@@ -551,9 +596,10 @@ def main(only=None):
                     fiscal_year, estimate_type, amount_thousands,
                     source_file, sheet_name)
                    VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)""",
-                (edition, by, portfolio, agency, r["outcome_number"],
+                (edition, by, portfolio, rec_agency, r["outcome_number"],
                  r["outcome_description"], r["program_number"],
-                 r["program_name"], r["fiscal_year"], r["estimate_type"],
+                 PROGRAM_NAME_OVERRIDES.get((rec_agency, r["program_name"]), r["program_name"]),
+                 r["fiscal_year"], r["estimate_type"],
                  r["amount_thousands"], rel, r.get("sheet_name")))
             inserted += 1
     con.commit()

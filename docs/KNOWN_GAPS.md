@@ -18,39 +18,64 @@ from Table 1.2).
   names are derived from filenames and are not normalised across years —
   see "Agency name drift" below).
 
-## 1. Defence's core operational programs are not captured
+## 1. Defence's programs: parsed from per-program cost summaries
 
 Defence does not publish the standard "Budgeted expenses for Outcome N"
-table that every other agency uses. Instead its PBS spreads each
-program's costs across a bespoke set of sheets:
+table that every other agency uses. Instead each program gets its own
+`Table N: Cost Summary for Program N.M - <name>` block, often several per
+physical sheet. ASA and ANNPSR (Defence-portfolio agencies set up from the
+same template) use the same block under a "Budgeted Expenses for Outcome
+1" title, introduced by a plain `Program 1.1 - <name>` line.
 
-- `Table 12: Total Budgeted Resources Available for Outcome N` — lists
-  programs but without a clean per-program total row (just "Revenues from
-  other sources" / "Expenditure funded by appropriations" line items).
-- `Table 13, 14, 15, ...: Cost Summary for Program N.M` — one block per
-  program, often multiple programs per physical sheet, with a 3-row split
-  header (`2024-25` / `Estimated Actual` / `$'000` each on their own row)
-  and the total on a line like `Program 1.1 - <name> Total funded
-  expenditure [a]`.
+`parse_pbs.parse_cost_summary_sheet()` reads these. Each program's figure
+is its block's **`Total operating expenses`** row (2020-21 onward) or
+**`Total expenses`** row (2017-18 to 2019-20): the program's accrual
+expenses, the same basis as every other agency's program totals. Its
+records are *supplementary*: they only fill programs the standard parser
+didn't produce (Defence's administered programs are also in a
+standard-style table and keep that version).
 
-This structure is unique to Defence and is **not parsed** by the current
-tooling. What *is* captured for Defence's main department are its smaller
-administered programs (superannuation, housing assistance, etc.) that
-happen to live on a separate, standard-format sheet in the same workbook.
+**What it is not:**
 
-**Impact:** Defence portfolio figures in the database substantially
-understate Defence's true program-level spend (its core Outcome 1-3
-operational/capability programs, the bulk of its ~$50-80B annual budget,
-are missing).
+- **Capital purchases are excluded.** The blocks also report capital
+  expenditure (most of Defence's capability acquisition, ~$16bn in
+  2026-27). That money reaches these figures only gradually, as
+  depreciation. Program "Total funded expenditure" (expenses + capital)
+  is deliberately not used.
+- **Since 2020-21, totals sit ~1-3% below the department's income
+  statement.** The cost summaries net asset write-down reversals into
+  write-downs; the income statement reports write-downs gross and the
+  reversals as a separate gain. In 2026-27 that is exactly the gap:
+  $1.03bn of reversals against a 1.93% shortfall. 2017-18 to 2019-20 match
+  the income statement to within 0.02%.
+- **Programs 2.20 and 2.21** (super benefits and nominal interest) are
+  one combined table in the source, so they're one row under 2.20, as
+  before.
 
-**If this is wanted:** a dedicated Defence-specific parser branch would
-be needed to walk the `Table 12` / `Table 13+` structure. Not yet built.
+**Remaining gaps:**
+
+- **2022-23 MYEFO:** Defence's (and ASD's) PAES Excel file has only the
+  measure and appropriation tables; the cost summaries were published
+  only in the PDF. No Defence program data for that edition.
+- **2017-18 and 2018-19 MYEFO** have no prior-year actual column (just
+  Budget / Revised / Variation / forward estimates), so those editions
+  contribute `revised_estimate` and `forward_estimate` rows but no
+  `estimated_actual` (see `find_column_map()`'s fallback).
+- Program names drift across editions (e.g. "Operations Contributing to
+  the *Security* of the Immediate Neighbourhood" becomes "...*Safety*
+  of..."), which breaks `program_name`-keyed series the same way it does
+  for any other agency (section 4).
+
+The 2018-19 Budget is the one edition whose Defence workbook also carries
+ASD's and DHA's tables; `patches/defence_2018_19_budget_asd_dha.py`
+attributes those to ASD and DHA so their "Program 1.1" doesn't collide
+with Defence's own.
 
 ## 2. Files with no data at all (19 of 1,506)
 
-- **ASD, ASA** (intelligence agencies within the Defence portfolio) —
-  missing in most years. Appear to use a Defence-style bespoke layout, or
-  lack a program-level breakdown entirely.
+- **ASD (2022-23 MYEFO)** — its PAES Excel file has no program table,
+  like Defence's own that edition (section 1). ASA and ANNPSR are now
+  covered by the cost-summary parser.
 - **Department of the Senate, Parliamentary Budget Office, Department of
   the House of Representatives (some years)** — small parliamentary
   entities that in several years appear to genuinely have no
@@ -61,6 +86,20 @@ be needed to walk the `Table 12` / `Table 13+` structure. Not yet built.
 - **`2022-23 October Budget/.../NQWIA PBS Tables.xlsx`** — the file
   itself is corrupt (not a valid `.xlsx`/zip archive), can't be opened at
   all.
+
+**Duplicate source files are skipped** (`build_db.EXCLUDED_SOURCE_FILES`,
+also honoured by `build_measures_db.py`): second copies of a workbook
+whose parsed figures match the kept copy exactly. The official 2022-23
+PAES zip ships Health's ACQSC, ADHA and Health workbooks under both
+Health/ and Finance/; the 2022-23 March Budget has ARPANSA under both
+Health and Finance; and 2017-18 Budget Agriculture has a second "without
+titles" version of its workbook.
+
+**2022-23 MYEFO is sparse by nature.** There was no 2022-23 MYEFO (the
+October 2022 Budget stood in), so that edition label holds only the
+February 2023 PAES: 27 workbooks in the official zip, for the agencies
+with additional estimates that year, most containing only measures and
+appropriation tables. Its BP2 measure text is empty for the same reason.
 
 Run `python3 pipeline/build_db.py` and check the `ZERO-RECORD FILES` /
 `ERROR FILES` sections of its output for the current exact list — it's
@@ -135,6 +174,12 @@ key across years — use `program_name` for that instead (per the original
 brief), and expect agency/portfolio to need their own normalisation pass
 if you want portfolio/agency-level rollups.
 
+Folder-name prefixes "<year> PBS " (2021-22 Budget, 2022-23 March Budget)
+and "<year> PAES " (2020-21 and 2021-22 MYEFO) are stripped at ingest by
+`build_db.clean_portfolio()`. Before the PAES case was added, every row
+from those two MYEFO editions sat under portfolios like "2020-21 PAES
+Health", which no portfolio filter in the backend matched.
+
 ## 5. `estimate_type` coverage nuance
 
 Only `estimated_actual`, `budget`, and `forward_estimate` are extracted.
@@ -156,6 +201,38 @@ year, since numbers get reused for different programs over time. A bare
 outcome integer on a "Departmental" line (no decimal, meaning "this
 outcome's departmental allocation as a whole") is stored as program
 number `"X.0"` with `is_departmental=1`.
+
+**De-duplicated across workbooks** (`pipeline/dedupe_measure_impacts.py`,
+run after `build_agency_aliases.py`). `measure_impacts` starts as the
+union of every workbook's Table 1.2, and the same money is often
+published twice: a portfolio's table includes a line for an agency in
+another portfolio (Health's lists "Department of the Treasury" for the
+payments Treasury makes to the states; Treasury's own PBS lists them
+again), and a department's portfolio-wide table lists each of its
+agencies, which list themselves again in their own files. Before the
+step, the 2026-27 "National Health Reform Agreement - hospital funding"
+measure summed to $36bn instead of $18bn, and "Securing the National
+Disability Insurance Scheme" counted NDIA's $37bn saving twice. The rule:
+an agency's own workbook is authoritative for that agency, so a row from
+any other workbook is dropped when the agency's own workbook reports the
+same measure. ~80% of dropped rows equal the kept figure exactly; the rest
+are restatements that differ (rounding, timing, an occasional doubled or
+sign-flipped copy), where the agency's own figure is kept. Residual
+exact-amount duplicates after the step are ~$1-2bn gross, mostly agency
+spellings that agency_aliases can't resolve (e.g. "Services Australia"
+vs "SAus" in some pre-2022 editions). `measure_programs` is not
+de-duplicated: it has no $ amounts, and its cross-portfolio rows are what
+keep a Health measure paid through Treasury listed under Health.
+
+**Defence** has no standard Table 1.2. Its own one-row-per-measure table
+($m, "Table 2: Defence <year> Budget Measures" / PAES "Variation to
+Defence Funding") is read by `parse_measures.parse_defence_measures_sheet()`,
+stopping before its "Other Budget Adjustments" section (foreign exchange,
+operations: not measures). That table is missing from Defence's Excel
+files for the 2024-25 and 2025-26 Budgets and the 2023-24 to 2025-26
+MYEFOs (PDF only), so those editions have no Defence `measure_impacts`;
+BP2's headline financials (`measure_text_headline_financial`, $m) still
+cover Defence's measures there.
 
 **Scope: all 19 Budget/MYEFO editions, 2017-18 through 2025-26** (both the
 March and October 2022-23 Budgets) — expanded from an initial 3-edition
@@ -678,8 +755,7 @@ already-documented `"Supporting Connectivity,"` genuine source defect
   Annual-appropriations/Movement-of-Funds/Other-Variations/Special-
   appropriations sub-groups, each with named $ line items) is a
   genuinely different structure from the Measure→Agency→category-lines
-  shape this parser is built around, not just different wording — the
-  same call already made for Defence's own bespoke format (section 1).
+  shape this parser is built around, not just different wording.
   Force-fitting it would risk misattributing real $ figures to the wrong
   measure/agency, worse than a clean, documented gap. **This edition's
   own PBS measures are therefore under-covered** (19 distinct measures

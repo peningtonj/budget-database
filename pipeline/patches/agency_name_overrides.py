@@ -23,8 +23,31 @@ files) so it's obvious which single document each entry targets.
 # "Financial Tables" (that edition's actual content, not a distinct
 # agency). Both confirmed to be DVA's normal PAES submission for that
 # edition.
+#
+# Defence-portfolio filenames carry a different one-off decoration almost
+# every edition ("Defence PBS - ASD Tables", "Financial Tables", "PBS
+# Defence - Dept of Defence", a full "Australian Signals Directorate", an
+# all-caps "DEFENCE", the regulator's own "ANNPSA" typo for ANNPSR, ...),
+# which left the same three agencies spread over a dozen spellings
+# ("Defence Defence", "Defence Financial", "Defence Dept of Defence",
+# "Defence Housing Australia", ...). Each maps to the short name that
+# agency's files use in every other edition: Defence, ASD, DHA, ANNPSR.
 OVERRIDES = {
     "2023-24 PAES tables - DVA (for Finance).xlsx": "DVA",
     "DVA PAES 2019-20 - for web publishing.xlsx": "DVA",
     "2021-22 DVA PAES - Financial Tables.xlsx": "DVA",
+    "PBS 2017-18 PBS - Defence Housing tables.xlsx": "DHA",
+    "2019-20 Defence PBS - ASD Tables - clean.xlsx": "ASD",
+    "2019-20 Defence PBS - DHA Tables - clean.xlsx": "DHA",
+    "2019-20 Defence PBS - Defence - clean.xls": "Defence",
+    "ASD Financial Tables.xlsx": "ASD",
+    "DHA Financial Tables.xlsx": "DHA",
+    "Defence Financial Tables.xlsx": "Defence",
+    "2021-22 PBS Defence - ASD.xlsx": "ASD",
+    "2021-22 PBS Defence - DHA.xlsx": "DHA",
+    "2021-22 PBS Defence - Dept of Defence.xlsx": "Defence",
+    "2022-23 PBS Australian Signals Directorate.xlsx": "ASD",
+    "2022-23 PBS Defence Housing Australia.xlsx": "DHA",
+    "2025-26 PAES ANNPSA_Cleaned.xlsx": "ANNPSR",
+    "2025-26 PAES DEFENCE.xlsx": "Defence",
 }

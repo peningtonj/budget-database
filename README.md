@@ -96,6 +96,7 @@ python3 pipeline/build_db.py               # program_expenses
 python3 pipeline/build_measures_db.py      # measure_impacts, measure_programs
 python3 pipeline/build_bp2_db.py           # measure_text*
 python3 pipeline/build_agency_aliases.py   # agency_aliases
+python3 pipeline/dedupe_measure_impacts.py # drop measure_impacts rows that restate another agency's own figures
 backend/.venv/bin/python pipeline/build_measure_embeddings.py   # chroma_measures/
 ```
 

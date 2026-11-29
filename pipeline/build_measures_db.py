@@ -59,7 +59,7 @@ import traceback
 from collections import defaultdict
 
 from parse_measures import parse_workbook_measures
-from build_db import clean_agency
+from build_db import clean_agency, is_excluded_source
 from measure_id import MeasureIdAssigner
 
 # Repo root (this file lives in pipeline/); data/ and programs.db sit one up.
@@ -134,7 +134,7 @@ def iter_files(root_dir):
             continue
         files = glob.glob(os.path.join(pdir, "*.xlsx")) + glob.glob(os.path.join(pdir, "*.xls"))
         for f in sorted(set(files)):
-            if os.path.basename(f).startswith(("~$", ".")):
+            if os.path.basename(f).startswith(("~$", ".")) or is_excluded_source(f):
                 continue
             yield portfolio, f
 

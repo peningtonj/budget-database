@@ -363,7 +363,7 @@ def normalize_fiscal_years(cmap):
     return out
 
 
-def find_column_map(rows, max_window=5):
+def find_column_map(rows, max_window=5, allow_fallback=True):
     """Locate the header block. Returns (actual_row_index, {col_index: (fiscal_year, estimate_type)}).
 
     Some years split the header across multiple rows -- e.g. row1 has the
@@ -377,7 +377,18 @@ def find_column_map(rows, max_window=5):
     'actual'/'estimated' text (not just the window's start row) -- callers
     use it to tell "header precedes this program row" from "this program
     title happens to sit a couple of rows above the real header".
+
+    Fallback: a few PAES workbooks have no prior-year actual column at all
+    -- Defence's 2017-18 and 2018-19 MYEFO have just "Budget Estimate",
+    "Revised Estimate", "Variation" and forward estimates, and a brand-new
+    agency's first PAES (ANNPSR's 2025-26) has only the budget year and
+    forward estimates. Only when no window anywhere yields an
+    estimated-actual column, the first window with a budget column plus a
+    revised_estimate column (preferred) or plus forward estimates is used
+    instead. A "Variation" column has no fiscal year, so col_types()
+    already drops it.
     """
+    fallback = {}   # preference rank -> (row index, cmap)
     for i in range(len(rows)):
         block = []
         for k in range(max_window):
@@ -410,6 +421,23 @@ def find_column_map(rows, max_window=5):
                 if "actual" in row_text or "estimated" in row_text:
                     actual_idx = i + offset
             return actual_idx, normalize_fiscal_years(cand)
+        types = [t for _, t in cand.values()]
+        if n_actual == 0 and "budget" in types:
+            if "revised_estimate" in types:
+                rank = 0
+            elif types.count("forward_estimate") >= 2:
+                rank = 1
+            else:
+                rank = None
+            if rank is not None and rank not in fallback:
+                header_idx = i
+                for offset, r in enumerate(block):
+                    row_text = " ".join(str(c) for c in r if c is not None).lower()
+                    if "budget" in row_text:
+                        header_idx = i + offset
+                fallback[rank] = (header_idx, normalize_fiscal_years(cand))
+    if fallback and allow_fallback:
+        return fallback[min(fallback)]
     return None, {}
 
 
@@ -471,10 +499,14 @@ def find_workbook_column_map(sheets):
     at all), the column layout can be safely borrowed from a sibling sheet
     that does have one, rather than losing that sheet's data entirely.
     """
-    for rows in sheets.values():
-        _, cmap = find_column_map(rows)
-        if cmap:
-            return cmap
+    # Prefer a sibling with a genuine estimated-actual header over one that
+    # only matched find_column_map's no-actual-column fallback (which an
+    # appropriation-bill table's "Budget / Revised" columns can satisfy).
+    for allow_fallback in (False, True):
+        for rows in sheets.values():
+            _, cmap = find_column_map(rows, allow_fallback=allow_fallback)
+            if cmap:
+                return cmap
     return {}
 
 
@@ -636,6 +668,99 @@ def parse_outcome_sheet(rows, sheet_name=None, outcome_names=None, fallback_cmap
     return outcome_no, outcome_desc, records
 
 
+# ---- Defence-style per-program cost summaries ---------------------------------
+#
+# Defence (and, inheriting its template, ASA and ANNPSR) never publish the
+# standard "Budgeted expenses for Outcome N" table with a "Total expenses for
+# Program N.M" row per program. Instead each program gets its own block:
+#
+#   Table 13: Cost Summary for Program 1.1 - Operations Contributing to ...
+#     <header: Estimated actual / Budget / Forward estimates>
+#     Employees, Suppliers, ... Depreciation ...
+#     Total operating expenses          <- 2020-21 onward
+#     Total expenses                    <- 2017-18 to 2019-20 (same meaning)
+#     Capital expenditure ... / Income ...
+#
+# ASA/ANNPSR put the same block under a "Budgeted Expenses for Outcome N"
+# title, introduced by a plain "Program 1.1 - <name>" line. The block's
+# "Total (operating) expenses" row is the program's accrual expenses -- the
+# same basis as every other agency's program total. (Since 2020-21 Defence
+# nets write-down reversals into it, so these sum ~1-3% below the
+# department's income statement "Total expenses", which reports reversals
+# as a separate gain.) Capital purchases are deliberately not included.
+
+COST_SUMMARY_RE = re.compile(
+    r"cost\s+summary\s+for\s+(?:administered\s+)?program\s+(\d+\.\d+)\s*[-–:]?\s*(.*)", re.I | re.S)
+COST_SUMMARY_PROGRAM_LINE_RE = re.compile(r"^program\s+(\d+\.\d+)\s*[-–:]\s*(.+)$", re.I)
+COST_SUMMARY_TOTAL_RE = re.compile(r"^total\s+(?:operating\s+)?expenses$", re.I)
+BUDGETED_EXPENSES_TITLE_RE = re.compile(r"budgeted\s+expenses\s+for\s+outcome", re.I)
+# One table covering two programs ("Cost Summary for Program 2.20 Defence
+# Force Superannuation Benefits and Cost Summary for Administered Program
+# 2.21 ...") -- recorded under the first program, as the standard parser
+# already does for the same pair.
+SECOND_PROGRAM_RE = re.compile(
+    r"\s+and\s+(?:cost\s+summary\s+for\s+)?(?:administered\s+)?program\s+\d+\.\d+.*$", re.I | re.S)
+FOOTNOTE_SUFFIX_RE = re.compile(r"(\s*\[\w+\])+\s*$")
+
+
+def _row_label(row):
+    return next((norm(c) for c in row if isinstance(c, str) and norm(c)), "")
+
+
+def _cost_summary_start(row, allow_program_line):
+    for c in row:
+        if not isinstance(c, str):
+            continue
+        t = norm(c)
+        m = COST_SUMMARY_RE.search(t)
+        if m:
+            return m.group(1), m.group(2)
+        if allow_program_line:
+            m = COST_SUMMARY_PROGRAM_LINE_RE.match(t)
+            if m:
+                return m.group(1), m.group(2)
+    return None
+
+
+def parse_cost_summary_sheet(rows):
+    """Records for every 'Cost Summary for Program N.M' block in one sheet
+    (see the section comment above). A block only yields records if it has
+    both a recognisable column header and a Total (operating) expenses row,
+    so an unrelated table that happens to mention a program does nothing."""
+    head = " ".join(norm(c) for r in rows[:4] for c in r if isinstance(c, str))
+    allow_program_line = bool(BUDGETED_EXPENSES_TITLE_RE.search(head))
+    starts = [(i, *s) for i, r in enumerate(rows)
+              if (s := _cost_summary_start(r, allow_program_line))]
+    records = []
+    prev_cmap = None
+    for k, (i, pnum, pname) in enumerate(starts):
+        end = starts[k + 1][0] if k + 1 < len(starts) else len(rows)
+        # The header sits just below the block title (Defence) or just
+        # above the program line at the top of the sheet (ASA/ANNPSR).
+        _, cmap = find_column_map(rows[max(0, i - 3):min(end, i + 8)])
+        cmap = cmap or prev_cmap
+        prev_cmap = cmap
+        if not cmap:
+            continue
+        total = next((r for r in rows[i:end] if COST_SUMMARY_TOTAL_RE.match(_row_label(r))), None)
+        if total is None:
+            continue
+        name = SECOND_PROGRAM_RE.sub("", norm(pname))
+        name = clean_program_name(FOOTNOTE_SUFFIX_RE.sub("", name).strip(" -–:"))
+        for j, (fy, etype) in cmap.items():
+            amt = to_amount(total[j]) if j < len(total) else None
+            if amt is None:
+                continue
+            records.append({
+                "program_number": pnum,
+                "program_name": name,
+                "fiscal_year": fy,
+                "estimate_type": etype,
+                "amount_thousands": amt,
+            })
+    return records
+
+
 def parse_workbook(path):
     """Return list of records for every outcome/program in a workbook."""
     sheets = load_sheets(path)
@@ -653,6 +778,25 @@ def parse_workbook(path):
             rec["outcome_number"] = outcome_no
             rec["outcome_description"] = outcome_desc
             rec["sheet_name"] = name
+            out.append(rec)
+
+    # Cost-summary records come after every standard one and are flagged
+    # supplementary: they only fill in programs the standard outcome tables
+    # didn't produce (for Defence, every departmental program -- its
+    # administered ones also sit in a standard-style table). build_db.py
+    # drops a supplementary record whose key is already taken, AFTER patches
+    # have run -- a patch may move records to another agency first (see
+    # patches/defence_2018_19_budget_asd_dha.py), changing what collides.
+    desc_by_outcome = {r["outcome_number"]: r["outcome_description"] for r in out
+                       if r.get("outcome_description")}
+    for name, rows in sheets.items():
+        for rec in parse_cost_summary_sheet(rows):
+            outcome_no = int(rec["program_number"].split(".")[0])
+            rec["outcome_number"] = outcome_no
+            rec["outcome_description"] = (desc_by_outcome.get(outcome_no)
+                                          or outcome_names.get(outcome_no))
+            rec["sheet_name"] = name
+            rec["supplementary"] = True
             out.append(rec)
     return out
 

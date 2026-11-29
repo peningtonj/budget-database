@@ -1043,8 +1043,7 @@ def parse_workbook_measures(path):
         # standard Measure name -> Agency name -> category lines this
         # parser is built around (not just different section-header
         # wording, like the Revenue/Expense/Capital cases elsewhere in
-        # this file). Skipped rather than force-fit, the same call made
-        # for Defence's own bespoke format (see KNOWN_GAPS.md #1) --
+        # this file). Skipped rather than force-fit --
         # attempting it would risk misattributing real $ figures to the
         # wrong measure/agency, worse than a clean gap.
         if title_row is not None and "variations to outcomes" in title_row.lower():
@@ -1091,7 +1090,125 @@ def parse_workbook_measures(path):
                     "amount_thousands": amt,
                     "sheet_name": name,
                 })
+    if not out:
+        for name, rows in sheets.items():
+            out.extend(parse_defence_measures_sheet(rows, clean_agency(path), name))
     return out
+
+
+# ---- Defence's own measures table ---------------------------------------------
+#
+# Defence never publishes the standard Table 1.2 (measure -> agency ->
+# program lines, $'000). Its Budget PBS has "Table 2: Defence <year>
+# Budget Measures" and its PAES "Table 6: Variation to Defence Funding" (or
+# 2022-23's "Table 1: Defence 2022-23 Additional estimates measures"): one
+# row per measure, a Program column ("2.1", "Various"), then one column
+# per year in $m, then a total. Sections:
+#
+#   Departmental Budget Measures
+#     Receipt Measures / Payment Measures / Expenditure Measures
+#       <measure> | <program> | $m ...
+#     Total Departmental Budget Measures         <- measures end here
+#   Other Budget Adjustments                     <- foreign exchange,
+#     ...                                           operations: not measures
+#
+# Not in the Excel tables at all for 2024-25 and 2025-26 Budget or 2023-24
+# to 2025-26 MYEFO (PDF only) -- BP2's headline financials
+# (measure_text_headline_financial) are the fallback there.
+
+DEFENCE_MEASURES_TITLE_RE = re.compile(
+    r"table\s*\d+[a-z]?\s*:\s*(?:defence\b.*\bmeasures|variation\s+to\s+defence\s+funding)", re.I)
+_DEFENCE_SECTION_END_RE = re.compile(
+    r"^(total\s+departmental\s+budget\s+measures|total\s+net\s+budget\s+measures"
+    r"|other\s+.*budget\s+adjustments?)", re.I)
+# 2022-23 October Budget splits a measure across lines: a name-only row,
+# then one row per "Administered" / "Departmental" component.
+_DEFENCE_COMPONENT_RE = re.compile(r"^(administered|departmental)$", re.I)
+_DEFENCE_DIRECTION_RE = re.compile(r"^(receipt|payment|expenditure|expense|capital)\s+measures$", re.I)
+_DEFENCE_SKIP_RE = re.compile(r"^(total\b|(departmental\s+)?budget\s+measures$|departmental\s+budget\s+measures|notes?$)", re.I)
+_BRACKET_FOOTNOTE_RE = re.compile(r"(\s*\[\w{1,3}\])+\s*$")
+
+
+def _defence_programs(cell):
+    if cell is None:
+        return []
+    if isinstance(cell, (int, float)):
+        return [_format_program_num(cell)]
+    text = norm(cell)
+    if not text or text.lower().startswith("various"):
+        return []
+    return [p.strip() for p in re.split(r"[,&;/]|\band\b", text) if re.match(r"^\d+(\.\d+)?$", p.strip())]
+
+
+def parse_defence_measures_sheet(rows, agency, sheet_name=None):
+    """Long-format measure records from one Defence measures sheet, or []
+    if the sheet isn't one (see the section comment above)."""
+    head = " ".join(norm(c) for r in rows[:4] for c in r if isinstance(c, str))
+    if not DEFENCE_MEASURES_TITLE_RE.search(head):
+        return []
+    year_cols = find_measures_year_columns(rows)
+    if len(year_cols) < 2:
+        return []
+    header_idx = next(i for i, r in enumerate(rows[:8])
+                      if sum(1 for c in r if fiscal_year(c)) >= 2)
+    program_col = next((j for r in rows[:header_idx + 1] for j, c in enumerate(r)
+                        if isinstance(c, str) and norm(c).lower() == "program"), None)
+    first_year_col = min(year_cols)
+    # $m everywhere except 2022-23 MYEFO's table, which is in $'000.
+    header_text = " ".join(str(c) for r in rows[:header_idx + 1] for c in r if c is not None)
+    scale = 1 if "$'000" in header_text.replace("’", "'") else 1000
+    direction = "payment"
+    pending_name = None
+    out = []
+    for r in rows[header_idx + 1:]:
+        label_cells = [(j, c) for j, c in enumerate(r[:first_year_col])
+                       if isinstance(c, str) and norm(c) and j != program_col]
+        if not label_cells:
+            continue
+        label = norm(label_cells[0][1])
+        if _DEFENCE_SECTION_END_RE.match(label):
+            break
+        m = _DEFENCE_DIRECTION_RE.match(label)
+        if m:
+            direction = "receipt" if m.group(1).lower() == "receipt" else "payment"
+            continue
+        if _DEFENCE_SKIP_RE.match(label):
+            pending_name = None
+            continue
+        amounts = {fy: r[j] if j < len(r) else None for j, fy in year_cols.items()}
+        if not any(_is_data_like(v) for v in amounts.values()):
+            pending_name = label
+            continue
+        if _DEFENCE_COMPONENT_RE.match(label):
+            if pending_name is None:
+                continue
+            label = pending_name
+        else:
+            pending_name = None
+        name = _canon_measure_name(_BRACKET_FOOTNOTE_RE.sub("", label))
+        programs = _defence_programs(r[program_col]) if program_col is not None and program_col < len(r) else []
+        for fy, v in amounts.items():
+            amt_m = _to_float(v)
+            if amt_m is None:
+                continue  # 'nfp', '-', blank
+            out.append({
+                "measure_name": name,
+                "agency": agency,
+                "direction": direction,
+                "programs": programs,
+                "is_departmental": False,
+                "fiscal_year": fy,
+                "amount_thousands": int(round(amt_m * scale)),
+                "sheet_name": sheet_name,
+            })
+    return out
+
+
+def _to_float(v):
+    if isinstance(v, (int, float)):
+        return None if (isinstance(v, float) and math.isnan(v)) else float(v)
+    s = norm(v).replace(",", "").replace("(", "-").replace(")", "")
+    return float(s) if re.fullmatch(r"-?\d+(\.\d+)?", s) else None
 
 
 if __name__ == "__main__":
