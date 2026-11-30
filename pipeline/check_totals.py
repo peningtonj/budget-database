@@ -22,8 +22,10 @@ differences inside the published documents:
   documents_differ    our programs equal the printed outcome totals, but those
                       don't add up to the entity's reported total -- the PBS's
                       own tables disagree (EXPLAINED records known reasons)
-  source_error        a printed total that can't be right (DHDA's 2026-27 PBS
-                      prints 2027-28 Outcome 3 as $464bn, a duplicated digit)
+  source_error        a printed total that can't be right and has no patch yet
+  corrected           a printed total a patch corrects (patches/*.py,
+                      OUTCOME_TOTAL_CORRECTIONS) and our programs match -- e.g.
+                      DHDA's 2026-27 PBS prints 2027-28 Outcome 3 as $464bn
   no_outcome_totals   the entity prints no outcome totals to compare against
   no_reported_total   no income statement / administered schedule found
 
@@ -38,6 +40,7 @@ from collections import defaultdict
 
 from build_db import DB_PATH, budget_year, iter_files
 from parse_pbs import OUTCOME_TOTAL_RE, find_column_map, load_sheets, norm
+from patches import outcome_total_corrections, patch_name
 from series import LATEST_BUDGET_EDITION
 
 warnings.simplefilter("ignore")
@@ -109,7 +112,7 @@ def main():
         ours_m          REAL,           -- sum of our program figures
         printed_m       REAL,           -- printed outcome total(s)
         reported_m      REAL,           -- entity's reported total expenses (entity level)
-        status          TEXT NOT NULL,  -- match | parse_short | parse_over | documents_differ | source_error |
+        status          TEXT NOT NULL,  -- match | corrected | parse_short | parse_over | documents_differ | source_error |
                                         -- no_outcome_totals | no_reported_total
         note            TEXT
     );
@@ -124,7 +127,7 @@ def main():
         ours_ent[(src, fy)] += amt
 
     rep_rows, checks = [], []
-    for edition, _port, path, _rel in iter_files():
+    for edition, _port, path, rel in iter_files():
         src = os.path.basename(path)
         if src not in agency:
             continue
@@ -147,17 +150,25 @@ def main():
                 for j, (fy, _et) in cmap.items():
                     if j < len(r) and isinstance(r[j], (int, float)) and fy not in printed[o]:
                         printed[o][fy] = r[j]
+        corrections = outcome_total_corrections(rel)
+        for (o, fy), (was, now) in corrections.items():
+            if printed.get(o, {}).get(fy) == was:
+                printed[o][fy] = now
         for o, vals in printed.items():
             for fy, v in vals.items():
                 ours = ours_out.get((src, o, fy))
                 if ours is None:
                     continue
-                status = ("match" if abs(ours - v) <= 2 * 50 else
+                corrected = (o, fy) in corrections and printed[o][fy] == corrections[(o, fy)][1]
+                status = ("corrected" if corrected and abs(ours - v) <= 2 * 50 else
+                          "match" if abs(ours - v) <= 2 * 50 else
                           "source_error" if v > 3 * max(1, abs(ours)) else
                           "parse_short" if ours < v else "parse_over")
-                checks.append((edition, src, ag, "outcome", o, fy, ours / 1000, v / 1000, None, status,
-                               "printed total implausible against the programs and the other years" if status == "source_error"
-                               else None))
+                note = (f"printed {corrections[(o, fy)][0]:,} corrected to {corrections[(o, fy)][1]:,} by patch "
+                        f"{patch_name(rel)}" if corrected else
+                        "printed total implausible against the programs and the other years -- add a patch"
+                        if status == "source_error" else None)
+                checks.append((edition, src, ag, "outcome", o, fy, ours / 1000, v / 1000, None, status, note))
         reported = _entity_totals(sheets, edition)
         for fy, (dep, adm) in sorted(reported.items()):
             total = (dep or 0) + (adm or 0)

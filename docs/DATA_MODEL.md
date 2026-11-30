@@ -522,14 +522,15 @@ Portfolios have no published expense total: Table 1 "Portfolio Resources" is res
 | `match` | within rounding |
 | `parse_short` / `parse_over` | our programs fall short of / exceed the document's own figure: something to fix |
 | `documents_differ` | our programs equal the printed outcome totals, but those don't add up to the entity's reported total: the PBS's own tables disagree |
-| `source_error` | a printed total that can't be right |
+| `source_error` | a printed total that can't be right, with no patch yet |
+| `corrected` | a printed total corrected by a patch (`OUTCOME_TOTAL_CORRECTIONS` in `pipeline/patches/`), which our programs match |
 | `no_outcome_totals` / `no_reported_total` | nothing to compare against |
 
 `EXPLAINED` records known reasons. Defence's program cost summaries net write-down reversals off departmental expenses (a gain in its income statement, $1.03bn in 2026-27). Its administered programs are net of administered revenue (military superannuation contributions, $1.13bn). Its reported total is gross.
 
 **2026-27 Budget results**
 
-- 744 of 748 outcome checks match: one `source_error` (the DHDA typo) and CASA's Outcome 1, $1–14m over in three years.
+- 744 of 748 outcome checks match, and one is `corrected`: Health's printed 2027-28 Outcome 3 total of 464,303,678 has a stray digit. Patch `dhda_2026_27_outcome3_total_typo` corrects it to 46,430,368, the table's own programs plus departmental lines. The remaining exceptions are CASA's Outcome 1, $1–14m over in three years.
 - Entity level: no `parse_short`.
 - Agencies that report a total report $958.2bn; our programs for the same agencies sum to $954.5bn. The difference is the `documents_differ` / `no_outcome_totals` cases: Defence $2.15bn, the Future Fund Management Agency $0.78bn, ARENA $0.31bn, Industry $0.23bn, Climate Change $0.23bn…
 

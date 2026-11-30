@@ -26,6 +26,13 @@ Each patch is a module in this package that declares:
         build_db.py's own first-wins conflict resolution, so a patch can
         still rely on that final safety net for anything it doesn't touch.
 
+Optionally, a patch can also declare:
+
+    OUTCOME_TOTAL_CORRECTIONS = {(outcome_number, fiscal_year): (printed, corrected)}
+        A printed "Total expenses for Outcome N" that is itself wrong in the
+        source (a typo). Used by check_totals.py, which compares against the
+        corrected figure and reports the check as 'corrected'.
+
 Add a new patch by dropping in a new module with those two names -- nothing
 else needs to be registered or imported anywhere.
 """
@@ -62,3 +69,15 @@ def apply_patches(rel_path, records):
     if mod is None:
         return records
     return mod.apply(records)
+
+
+def outcome_total_corrections(rel_path):
+    """{(outcome_number, fiscal_year): (printed, corrected)} for a workbook,
+    from its patch's OUTCOME_TOTAL_CORRECTIONS (empty if none)."""
+    mod = _load_patches().get(rel_path)
+    return dict(getattr(mod, "OUTCOME_TOTAL_CORRECTIONS", {})) if mod else {}
+
+
+def patch_name(rel_path):
+    mod = _load_patches().get(rel_path)
+    return mod.__name__.rsplit(".", 1)[-1] if mod else None
