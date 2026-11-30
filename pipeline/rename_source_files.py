@@ -212,7 +212,7 @@ def main():
     rows = [r for r in rows if r["new_name"] != r["original_name"]]
     rows.sort(key=lambda r: (r["directory"], r["new_name"]))
     with open(MANIFEST, "w", newline="") as f:
-        w = csv.DictWriter(f, fieldnames=["directory", "original_name", "new_name"])
+        w = csv.DictWriter(f, fieldnames=["directory", "original_name", "new_name"], lineterminator="\n")
         w.writeheader()
         w.writerows(rows)
     print(f"Renamed {len(renames)}; manifest: {os.path.relpath(MANIFEST, ROOT)} ({len(rows)} rows)")

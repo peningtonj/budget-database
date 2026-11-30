@@ -10,7 +10,9 @@ estimates -- identified by their header text, not by position.
 The parser keys off *table content* rather than sheet names, because sheet
 names, row labels, and column offsets all drift between budget years.
 """
+import hashlib
 import os
+import pickle
 import re
 import math
 import pandas as pd
@@ -18,12 +20,53 @@ import pandas as pd
 
 # ---- low-level loading -------------------------------------------------------
 
+# Opening a workbook is most of the pipeline's run time -- openpyxl parses
+# every one of a workbook's (thousands of) named cell styles before reading
+# a single value -- and build_db.py, build_measures_db.py and
+# build_agency_aliases.py all read the same ~2,150 workbooks. load_sheets()
+# therefore caches each workbook's cell values on disk: the first step to
+# need a workbook opens it, every later step (and every later rebuild)
+# reads the cached values. warm_sheet_cache.py fills the cache for every
+# workbook in parallel up front.
+#
+# Keyed by path, size and modification time, so a replaced or edited
+# source file is re-read. Bump _CACHE_VERSION whenever _read_sheets()
+# changes what it returns. SHEET_CACHE=0 bypasses the cache; deleting
+# .cache/sheets/ clears it.
+_CACHE_DIR = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), ".cache", "sheets")
+_CACHE_VERSION = 1
+
+
+def _cache_path(path):
+    st = os.stat(path)
+    key = f"{_CACHE_VERSION}|{os.path.abspath(path)}|{st.st_size}|{st.st_mtime_ns}"
+    return os.path.join(_CACHE_DIR, hashlib.sha1(key.encode()).hexdigest() + ".pkl")
+
+
 def load_sheets(path):
     """Return {sheet_name: [ [cell, ...], ... ]} for any Excel format.
 
     Empty cells come back as None. Uses the right engine per extension so xlsx,
-    xls and xlsb all flow through one interface.
+    xls and xlsb all flow through one interface. Cached on disk -- see above.
     """
+    if os.environ.get("SHEET_CACHE") == "0":
+        return _read_sheets(path)
+    cache = _cache_path(path)
+    try:
+        with open(cache, "rb") as f:
+            return pickle.load(f)
+    except (OSError, EOFError, pickle.UnpicklingError):
+        pass
+    sheets = _read_sheets(path)
+    os.makedirs(_CACHE_DIR, exist_ok=True)
+    tmp = f"{cache}.{os.getpid()}.tmp"     # parallel warm-up: write, then rename into place
+    with open(tmp, "wb") as f:
+        pickle.dump(sheets, f, protocol=pickle.HIGHEST_PROTOCOL)
+    os.replace(tmp, cache)
+    return sheets
+
+
+def _read_sheets(path):
     ext = os.path.splitext(path)[1].lower()
     engine = {".xlsx": "openpyxl", ".xlsm": "openpyxl",
               ".xls": "xlrd", ".xlsb": "pyxlsb"}.get(ext, "openpyxl")

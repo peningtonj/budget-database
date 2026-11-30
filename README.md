@@ -36,6 +36,7 @@ pipeline/                The data ingestion pipeline (run from the repo root)
   derive_db.py             -> programs, program_estimates, program_expense_series,
                               measure_summary, measure_relations, editions, schema_guide
   rename_source_files.py   Gives raw source files unique, descriptive names (run once per download)
+  warm_sheet_cache.py      Opens every workbook once, in parallel, into the shared sheet cache
   series.py                Which figure to show per fiscal year (also used by the backend)
   build_measure_embeddings.py  -> chroma_measures/ vector index
   measure_id.py            Stable shareable id for a (measure_name, edition) pair
@@ -100,6 +101,7 @@ Run from the **repo root** with `data/` populated. Order matters — later
 steps read tables the earlier ones create:
 
 ```sh
+python3 pipeline/warm_sheet_cache.py       # open every workbook once, in parallel (cached in .cache/sheets)
 python3 pipeline/build_db.py               # program_expenses
 python3 pipeline/build_measures_db.py      # measure_impacts, measure_programs
 python3 pipeline/build_bp2_db.py           # measure_text*
@@ -109,6 +111,12 @@ python3 pipeline/normalise_db.py           # display-ready columns, source_docum
 python3 pipeline/derive_db.py              # programs, estimates by round, best-figure series, measure lineages
 backend/.venv/bin/python pipeline/build_measure_embeddings.py   # chroma_measures/
 ```
+
+Each workbook is opened once: `parse_pbs.load_sheets()` caches its cell
+values in `.cache/sheets/` (keyed by path, size and modification time), so
+the three steps that read workbooks -- and later rebuilds -- reuse them.
+`warm_sheet_cache.py` fills the cache in parallel; it's optional, but
+makes a first rebuild several times faster. `SHEET_CACHE=0` bypasses it.
 
 `build_measure_embeddings.py` uses the backend virtualenv because the API
 reads the index with the same `chromadb` version. The embedding model

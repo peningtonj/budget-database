@@ -25,9 +25,9 @@ import os
 import re
 import sqlite3
 
-from openpyxl import load_workbook
 
 from build_db import ROOT, DB_PATH, iter_files, clean_agency, budget_year
+from parse_pbs import load_sheets
 
 TITLE_RE = re.compile(r"^table\s+1\.1:?\s*(.+?)\s+resource\s+statement", re.I)
 SHEET_1_1_RE = re.compile(r"(?<![\d.])1\.1(?![\d.])")
@@ -91,17 +91,14 @@ def extract_formal_name(path):
     bespoke layouts, a handful of standards-board agencies, etc. -- these
     remain unresolved rather than guessed at)."""
     try:
-        wb = load_workbook(path, data_only=True, read_only=True)
+        sheets = load_sheets(path)   # cached -- the build steps before this one already read it
     except Exception:
         return None
-    sheet_name = find_1_1_sheet(wb.sheetnames)
+    sheet_name = find_1_1_sheet(list(sheets))
     if not sheet_name:
         return None
-    ws = wb[sheet_name]
-    try:
-        title = next(ws.iter_rows(max_row=1))[0].value
-    except StopIteration:
-        return None
+    rows = sheets[sheet_name]
+    title = rows[0][0] if rows and rows[0] else None
     if not title:
         return None
     m = TITLE_RE.match(_norm_dashes(str(title)).strip())

@@ -16,6 +16,7 @@ data/
 # NOT committed. Deployed by fetching a packaged copy from a GitHub
 # Release at build time (see render.yaml) rather than versioning a large
 # binary DB in git history. Regenerate locally (from the repo root) via:
+#   python3 pipeline/warm_sheet_cache.py &&
 #   python3 pipeline/build_db.py && python3 pipeline/build_measures_db.py &&
 #   python3 pipeline/build_bp2_db.py && python3 pipeline/build_agency_aliases.py &&
 #   python3 pipeline/dedupe_measure_impacts.py && python3 pipeline/normalise_db.py &&
@@ -23,6 +24,8 @@ data/
 #   backend/.venv/bin/python pipeline/build_measure_embeddings.py
 programs.db
 programs.db-journal
+# Cached workbook cell values (parse_pbs.load_sheets) -- derived, rebuilt on demand
+.cache/
 chroma_measures/
 chroma_measures.tar.gz
 
