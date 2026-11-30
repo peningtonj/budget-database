@@ -175,27 +175,37 @@ def create_schema(con):
         measure_id        TEXT NOT NULL,   -- stable 8-digit id, see _measure_id()
         edition           TEXT NOT NULL,
         measure_name      TEXT NOT NULL,
-        portfolio         TEXT NOT NULL,
-        agency            TEXT NOT NULL,
+        portfolio         TEXT,            -- canonical portfolio (normalise_db.py) -- show this
+        portfolio_raw     TEXT NOT NULL,   -- folder the workbook was filed under
+        agency            TEXT,            -- full agency name (normalise_db.py) -- show this
+        agency_raw        TEXT NOT NULL,   -- agency as typed in Table 1.2 (often a filename-derived code)
+        agency_match      TEXT,            -- how agency was resolved from agency_raw (normalise_db.py)
         direction         TEXT NOT NULL,   -- 'payment' | 'receipt'
         fiscal_year       TEXT NOT NULL,
-        amount_thousands  INTEGER NOT NULL,
-        source_file       TEXT NOT NULL
+        amount_thousands  INTEGER NOT NULL,-- $'000 as published
+        amount_m          REAL,            -- $m (normalise_db.py) -- show this
+        source_file       TEXT NOT NULL    -- bare workbook filename (source_documents)
     );
     CREATE TABLE measure_programs (
         id                INTEGER PRIMARY KEY,
         measure_id        TEXT NOT NULL,
         edition           TEXT NOT NULL,
         measure_name      TEXT NOT NULL,
-        portfolio         TEXT NOT NULL,
-        agency            TEXT NOT NULL,
+        portfolio         TEXT,            -- canonical portfolio (normalise_db.py) -- show this
+        portfolio_raw     TEXT NOT NULL,   -- folder the workbook was filed under
+        agency            TEXT,            -- full agency name (normalise_db.py) -- show this
+        agency_raw        TEXT NOT NULL,   -- agency as typed in Table 1.2 (often a filename-derived code)
+        agency_match      TEXT,            -- how agency was resolved from agency_raw (normalise_db.py)
         direction         TEXT NOT NULL,
         program_number    TEXT NOT NULL,   -- 'X.0' + is_departmental=1 means
         is_departmental   INTEGER NOT NULL,-- "Departmental (Outcome X)", not a real program
-        source_file       TEXT NOT NULL
+        program_name      TEXT,            -- resolved for that budget year (normalise_db.py)
+        outcome_number    INTEGER,         -- resolved alongside program_name
+        source_file       TEXT NOT NULL    -- bare workbook filename (source_documents)
     );
     """)
-    for col in ("edition", "measure_name", "agency", "direction", "measure_id"):
+    for col in ("edition", "measure_name", "agency", "agency_raw", "direction", "measure_id",
+                "source_file"):
         con.execute(f"CREATE INDEX idx_mi_{col} ON measure_impacts({col});")
         con.execute(f"CREATE INDEX idx_mp_{col} ON measure_programs({col});")
 
@@ -308,7 +318,7 @@ def main():
     touched_files = set()
     if subset:
         touched_editions = editions_to_run_labels
-        touched_files = {os.path.relpath(path, ROOT) for _, path, _ in explicit_files}
+        touched_files = {os.path.basename(path) for _, path, _ in explicit_files}
         # Read BEFORE the deletes below -- see _seed_from_existing's own
         # docstring for why every existing key needs seeding (not just
         # ones outside what's about to be deleted).
@@ -329,7 +339,7 @@ def main():
     def process(portfolio, path, edition):
         nonlocal files_scanned, files_with_data, impact_rows, program_rows
         files_scanned += 1
-        rel = os.path.relpath(path, ROOT)
+        rel = os.path.basename(path)
         try:
             recs = parse_workbook_measures(path)
         except Exception as e:
@@ -356,7 +366,7 @@ def main():
         for (mname, agency, direction, fy), amt in impacts.items():
             con.execute(
                 """INSERT INTO measure_impacts
-                   (measure_id, edition, measure_name, portfolio, agency, direction,
+                   (measure_id, edition, measure_name, portfolio_raw, agency_raw, direction,
                     fiscal_year, amount_thousands, source_file)
                    VALUES (?,?,?,?,?,?,?,?,?)""",
                 (measure_ids.get(mname, edition), edition, mname, portfolio, agency,
@@ -367,7 +377,7 @@ def main():
             for (prog_num, is_dept) in prog_set:
                 con.execute(
                     """INSERT INTO measure_programs
-                       (measure_id, edition, measure_name, portfolio, agency, direction,
+                       (measure_id, edition, measure_name, portfolio_raw, agency_raw, direction,
                         program_number, is_departmental, source_file)
                        VALUES (?,?,?,?,?,?,?,?,?)""",
                     (measure_ids.get(mname, edition), edition, mname, portfolio, agency,

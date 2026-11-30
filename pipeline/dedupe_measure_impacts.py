@@ -54,8 +54,7 @@ def _norm(name):
 
 
 def _rel(path):
-    # measure_impacts.source_file is repo-root-relative ("data/pbs/...");
-    # agency_aliases.source_file is the same. Normalise defensively.
+    # Both tables store the bare workbook filename. Normalise defensively.
     return os.path.normpath(path)
 
 
@@ -87,7 +86,7 @@ def find_duplicates(con):
     home = _home_files(con)
 
     rows = con.execute(
-        "SELECT id, measure_id, edition, agency, direction, source_file, fiscal_year, amount_thousands "
+        "SELECT id, measure_id, edition, agency_raw, direction, source_file, fiscal_year, amount_thousands "
         "FROM measure_impacts").fetchall()
 
     # Rule 1

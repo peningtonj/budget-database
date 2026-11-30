@@ -42,7 +42,7 @@ formal_by_edition_agency = {(e, s): f for e, s, f in cur.fetchall()}
 def main():
     cur.execute(
         """
-        select edition, portfolio, agency, outcome_number, outcome_description,
+        select edition, portfolio_raw, agency_raw, outcome_number, outcome_description,
                program_number, program_name, fiscal_year, amount_thousands
         from program_expenses
         where estimate_type = 'estimated_actual'

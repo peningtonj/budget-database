@@ -10,6 +10,8 @@
 // Statement 1, Table 1.1's own Real GDP / Nominal GDP forecasts (the
 // deflator isn't published as its own row there, but is exactly what's
 // implied: growth = (1 + nominal%) / (1 + real%) - 1).
+// Same table as pipeline/deflators.py (the MCP server's real-terms option)
+// -- keep the two in sync.
 export const DEFLATOR_INDEX = {
   "2016-17": 75.8419,
   "2017-18": 77.9124,

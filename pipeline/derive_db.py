@@ -1,0 +1,764 @@
+"""
+Derived tables for answering questions, built from the normalised tables
+(run after normalise_db.py). Everything here is deterministic and rebuilt
+from scratch each run.
+
+  editions                 every edition in publication order (edition
+                           strings don't sort chronologically: "2022-23
+                           MYEFO" < "2022-23 March Budget").
+  deflators                GDP deflator index per fiscal year, for real-
+                           terms figures (moved here from the website's
+                           inflation.svelte.js -- keep the two in sync).
+  programs                 one row per real program. Program names drift
+                           (case, punctuation, "&"/"and") and programs move
+                           portfolio in machinery-of-government changes;
+                           each such family gets one program_id, written
+                           back to program_expenses.program_id and
+                           measure_programs.program_id.
+  program_relations        curated successor programs (related_programs.py):
+                           different programs doing the same job, linked
+                           but not merged.
+  program_estimates        each edition's own figures for each program and
+                           fiscal year -- "what did each round say".
+  program_expense_series   one figure per program and fiscal year, the most
+                           authoritative available (series.stitch_series).
+  measure_relations        a measure's write-up citing an earlier measure
+                           ("builds on the 2023-24 MYEFO measure titled X"),
+                           resolved to that measure.
+  measure_summary          one row per measure per edition (see
+                           build_measure_summary), with its kind
+                           (extension, additional funding, saving...) and
+                           lineage -- the chain of measures it belongs to.
+  schema_guide             which column to show, which is raw.
+"""
+import hashlib
+import re
+import sqlite3
+from collections import Counter, defaultdict
+
+from build_db import DB_PATH, budget_year
+from deflators import CURRENT_FY, DEFLATOR_INDEX
+from related_programs import RELATED_PROGRAM_GROUPS
+from series import LATEST_BUDGET_EDITION, stitch_series
+
+# ---------------------------------------------------------------------------
+# editions
+
+
+def edition_order(edition):
+    """Publication order: within a budget year the Budget (May; 2022-23's
+    March then October) comes before MYEFO (December) / PAES (February)."""
+    by = budget_year(edition)
+    sub = 2 if edition.endswith("MYEFO") else 1 if "October" in edition else 0
+    return (int(by[:4]), sub)
+
+
+def published(edition):
+    """Approximate publication month. Budgets are in May (2022-23: March and
+    October); MYEFO in December, except 2022-23's, which is only the
+    February 2023 PAES."""
+    y = int(edition[:4])
+    if edition == "2022-23 MYEFO":
+        return "2023-02"
+    if edition.endswith("MYEFO"):
+        return f"{y}-12"
+    if "March" in edition:
+        return f"{y}-03"
+    if "October" in edition:
+        return f"{y}-10"
+    return f"{y}-05"
+
+
+def build_editions(con):
+    con.executescript("""
+    DROP TABLE IF EXISTS editions;
+    CREATE TABLE editions (
+        edition          TEXT PRIMARY KEY,  -- '2026-27 Budget', '2025-26 MYEFO', '2022-23 October Budget'
+        budget_year      TEXT NOT NULL,
+        kind             TEXT NOT NULL,     -- Budget | MYEFO
+        seq              INTEGER NOT NULL,  -- publication order, 1 = earliest; ORDER BY this, not edition
+        published        TEXT NOT NULL,     -- approximate publication month, YYYY-MM
+        is_latest        INTEGER NOT NULL,  -- 1 = the most recent round (Budget or MYEFO) ingested
+        is_latest_budget INTEGER NOT NULL,
+        has_program_expenses INTEGER NOT NULL,  -- PBS/PAES program tables ingested
+        has_measure_figures  INTEGER NOT NULL,  -- PBS/PAES Table 1.2 (measure_impacts) ingested
+        has_measure_text     INTEGER NOT NULL   -- Budget Paper No. 2 / MYEFO Appendix A ingested
+    );
+    """)
+    sets = {t: {e for (e,) in con.execute(f"SELECT DISTINCT edition FROM {t}")}
+            for t in ("program_expenses", "measure_impacts", "measure_text")}
+    eds = sorted(set().union(*sets.values()), key=edition_order)
+    con.executemany("INSERT INTO editions VALUES (?,?,?,?,?,?,?,?,?,?)", [
+        (e, budget_year(e), "MYEFO" if e.endswith("MYEFO") else "Budget", i + 1, published(e),
+         int(i == len(eds) - 1), int(e == LATEST_BUDGET_EDITION), int(e in sets["program_expenses"]),
+         int(e in sets["measure_impacts"]), int(e in sets["measure_text"]))
+        for i, e in enumerate(eds)])
+    return {e: i + 1 for i, e in enumerate(eds)}
+
+
+def build_deflators(con):
+    con.executescript("""
+    DROP TABLE IF EXISTS deflators;
+    CREATE TABLE deflators (
+        fiscal_year  TEXT PRIMARY KEY,
+        gdp_deflator REAL NOT NULL,   -- index; real $ in base year = nominal * base / this
+        is_base_year INTEGER NOT NULL -- 1 for the year real-terms figures are expressed in
+    );
+    """)
+    con.executemany("INSERT INTO deflators VALUES (?,?,?)",
+                    [(fy, v, int(fy == CURRENT_FY)) for fy, v in DEFLATOR_INDEX.items()])
+
+
+# ---------------------------------------------------------------------------
+# program identity
+
+# Labels several agencies each use for their own, unrelated programs.
+_GENERIC_RE = re.compile(r"^(program support|other administered|departmental|administered|"
+                         r"cross[- ]outcome|corporate|enabling services)", re.I)
+
+
+def fold(name):
+    """Name key that ignores case, punctuation, '&' vs 'and', 'programme'."""
+    s = name.lower().replace("’", "'").replace("&", " and ")
+    s = re.sub(r"\bprogramme\b", "program", s)
+    s = re.sub(r"[^a-z0-9]+", " ", s)
+    return re.sub(r"\s+", " ", s).strip()
+
+
+def _pid(*parts):
+    return hashlib.sha1("|".join(parts).encode()).hexdigest()[:8]
+
+
+def build_programs(con, seq):
+    """Assign program_id to every program_expenses row.
+
+    Rows whose names fold to the same key are one program, across
+    portfolios too -- a program that moves keeps its name -- unless the
+    name runs concurrently in two portfolios in more than one edition.
+    Those are several agencies each running their own part (the Clean
+    Energy Regulator's and the department's "Reducing Australia's
+    greenhouse gas emissions"; the submarine program across Defence, ASA
+    and others), so they're split per agency, which follows each part
+    through portfolio renames. One shared edition is just a handover (NDIS
+    in 2025-26 MYEFO). Generic labels ("Program Support for Outcome 1")
+    are always split per agency."""
+    con.executescript("""
+    DROP TABLE IF EXISTS programs;
+    CREATE TABLE programs (
+        program_id      TEXT PRIMARY KEY,  -- stable across rebuilds (hash of the name key)
+        program_name    TEXT NOT NULL,     -- most recent name -- show this
+        portfolio       TEXT NOT NULL,     -- most recent portfolio
+        agency          TEXT,              -- most recent agency
+        outcome_number  INTEGER,           -- most recent outcome
+        outcome_description TEXT,
+        first_fiscal_year TEXT,
+        last_fiscal_year  TEXT,
+        last_edition    TEXT,              -- latest edition that reports the program
+        name_variants   TEXT,              -- every name it was published under, ' | '-separated
+        portfolios      TEXT,              -- every portfolio it sat in, oldest first
+        combined_from   TEXT NOT NULL      -- single | name_variants | portfolio_changed (moved, or the
+                                       -- portfolio was renamed) | name_variants+portfolio_changed
+    );
+    """)
+    for t in ("program_expenses", "measure_programs"):
+        cols = {r[1] for r in con.execute(f"PRAGMA table_info({t})")}
+        if "program_id" not in cols:
+            con.execute(f"ALTER TABLE {t} ADD COLUMN program_id TEXT")
+            con.execute(f"CREATE INDEX idx_{t}_program_id ON {t}(program_id)")
+
+    units = con.execute("""SELECT DISTINCT program_name, portfolio, agency, edition FROM program_expenses
+                           WHERE program_name IS NOT NULL AND portfolio IS NOT NULL""").fetchall()
+    concurrent = defaultdict(Counter)   # fold key -> {edition: n portfolios}
+    ports_by = defaultdict(set)
+    for name, port, agency, ed in units:
+        ports_by[(fold(name), ed)].add(port)
+    for (k, ed), ps in ports_by.items():
+        if len(ps) > 1:
+            concurrent[k][ed] = len(ps)
+
+    def program_key(name, port, agency):
+        k = fold(name)
+        if _GENERIC_RE.match(k):
+            return _pid(k, port, agency or "")
+        if len(concurrent.get(k, ())) > 1:
+            return _pid(k, "agency", agency or "")
+        return _pid(k)
+
+    # Curated successor groups name programs by (name, portfolio).
+    key_of = {}
+    for name, port, agency, ed in units:
+        key_of[(name, port, agency)] = program_key(name, port, agency)
+    con.executemany("UPDATE program_expenses SET program_id = ? "
+                    "WHERE program_name = ? AND portfolio = ? AND agency IS ?",
+                    [(pid, n, p, a) for (n, p, a), pid in key_of.items()])
+    # measure_programs: same key from its resolved name/portfolio/agency;
+    # fall back to (name, portfolio) when the agency spelling differs.
+    by_name_port = defaultdict(set)
+    for (n, p, a), pid in key_of.items():
+        by_name_port[(n, p)].add(pid)
+    mp = con.execute("SELECT DISTINCT program_name, portfolio, agency FROM measure_programs "
+                     "WHERE program_name IS NOT NULL").fetchall()
+    updates = []
+    for n, p, a in mp:
+        pid = key_of.get((n, p, a))
+        if not pid and len(by_name_port.get((n, p), ())) == 1:
+            pid = next(iter(by_name_port[(n, p)]))
+        if pid:
+            updates.append((pid, n, p, a))
+    con.executemany("UPDATE measure_programs SET program_id = ? "
+                    "WHERE program_name = ? AND portfolio = ? AND agency IS ?", updates)
+
+    rows = con.execute("""SELECT program_id, program_name, portfolio, agency, outcome_number,
+                                 outcome_description, edition, min(fiscal_year), max(fiscal_year)
+                          FROM program_expenses WHERE program_id IS NOT NULL
+                          GROUP BY program_id, program_name, portfolio, agency, edition""").fetchall()
+    by_pid = defaultdict(list)
+    for r in rows:
+        by_pid[r[0]].append(r)
+    out = []
+    for pid, rs in by_pid.items():
+        rs.sort(key=lambda r: seq[r[6]])
+        last = rs[-1]
+        names = list(dict.fromkeys(r[1] for r in reversed(rs)))
+        ports = list(dict.fromkeys(r[2] for r in rs))
+        how = "+".join(x for x, cond in (("name_variants", len(names) > 1),
+                                         ("portfolio_changed", len(ports) > 1)) if cond) or "single"
+        out.append((pid, last[1], last[2], last[3], last[4], last[5],
+                    min(r[7] for r in rs), max(r[8] for r in rs), last[6],
+                    " | ".join(names), " | ".join(ports), how))
+    con.executemany(f"INSERT INTO programs VALUES ({','.join('?' * 12)})", out)
+    # Some 2026-27 Budget workbooks don't yield outcome descriptions: take
+    # the latest one published for the same agency and outcome number.
+    con.execute("""UPDATE programs SET outcome_description = (
+                       SELECT e.outcome_description FROM program_expenses e JOIN editions d USING (edition)
+                       WHERE e.program_id = programs.program_id AND e.outcome_number = programs.outcome_number
+                         AND e.outcome_description IS NOT NULL ORDER BY d.seq DESC LIMIT 1)
+                   WHERE outcome_description IS NULL""")
+    return Counter(r[11] for r in out)
+
+
+def build_program_relations(con):
+    con.executescript("""
+    DROP TABLE IF EXISTS program_relations;
+    CREATE TABLE program_relations (
+        program_id          TEXT NOT NULL,
+        related_program_id  TEXT NOT NULL,
+        relation            TEXT NOT NULL,  -- predecessor | successor
+        note                TEXT            -- why they're related (curated)
+    );
+    """)
+    pid_of = dict(((n, p), pid) for pid, n, p in con.execute(
+        "SELECT DISTINCT program_id, program_name, portfolio FROM program_expenses WHERE program_id IS NOT NULL"))
+    first = dict(con.execute("SELECT program_id, first_fiscal_year FROM programs"))
+    rows = []
+    for g in RELATED_PROGRAM_GROUPS:
+        ids = list(dict.fromkeys(pid_of[(m["program_name"], m["portfolio"])] for m in g["programs"]
+                                 if (m["program_name"], m["portfolio"]) in pid_of))
+        ids.sort(key=lambda i: first.get(i) or "")
+        for a in ids:
+            for b in ids:
+                if a != b:
+                    rows.append((a, b, "successor" if first[b] > first[a] else "predecessor", g["note"]))
+    con.executemany("INSERT INTO program_relations VALUES (?,?,?,?)", rows)
+    return len(rows)
+
+
+# ---------------------------------------------------------------------------
+# program figures
+
+
+def _combine_reports(per_unit):
+    """Several (portfolio, agency) units reporting the same program, year,
+    estimate type and edition. Within one portfolio they're complementary
+    (two agencies each run part of it) -- sum. Across portfolios it's a
+    handover, where the old portfolio restates the new one's figures --
+    take the larger. Returns (amount_thousands, contributing units)."""
+    by_port = defaultdict(lambda: [0, []])
+    for (port, agency), (amt, meta) in per_unit.items():
+        by_port[port][0] += amt
+        by_port[port][1].append(meta)
+    port, (amt, metas) = max(by_port.items(), key=lambda kv: abs(kv[1][0]))
+    return amt, metas
+
+
+def build_program_figures(con, seq):
+    con.executescript("""
+    DROP TABLE IF EXISTS program_estimates;
+    CREATE TABLE program_estimates (
+        program_id     TEXT NOT NULL,
+        edition        TEXT NOT NULL,
+        edition_seq    INTEGER NOT NULL,  -- editions.seq; ORDER BY this
+        fiscal_year    TEXT NOT NULL,
+        estimate_type  TEXT NOT NULL,     -- estimated_actual | revised_estimate | budget | forward_estimate
+        amount_m       REAL NOT NULL,     -- $m as that edition reported it
+        program_name   TEXT,              -- as that edition named it
+        portfolio      TEXT,
+        agency         TEXT,
+        outcome_number INTEGER,
+        outcome_description TEXT,
+        source_file    TEXT,              -- ' | '-separated when several workbooks report it
+        PRIMARY KEY (program_id, edition, fiscal_year, estimate_type)
+    );
+    DROP TABLE IF EXISTS program_expense_series;
+    CREATE TABLE program_expense_series (
+        program_id     TEXT NOT NULL,
+        fiscal_year    TEXT NOT NULL,
+        amount_m       REAL NOT NULL,     -- $m, the figure to show for this year
+        estimate_type  TEXT NOT NULL,
+        is_actual      INTEGER NOT NULL,  -- 1 = reported outcome (estimated_actual), 0 = forecast
+        edition        TEXT NOT NULL,     -- edition the figure comes from
+        program_name   TEXT,              -- as named in that edition
+        portfolio      TEXT,              -- portfolio/agency/outcome in that edition: use these to
+        agency         TEXT,              -- total by portfolio, agency or outcome for a fiscal year
+        outcome_number INTEGER,
+        outcome_description TEXT,
+        source_file    TEXT,
+        PRIMARY KEY (program_id, fiscal_year)
+    );
+    """)
+    reports = defaultdict(dict)   # (pid, edition, fy, etype) -> {(port, agency): [amt, meta]}
+    for pid, ed, fy, et, amt, name, port, agency, onum, odesc, src in con.execute(
+            "SELECT program_id, edition, fiscal_year, estimate_type, amount_thousands, program_name, portfolio, "
+            "agency, outcome_number, outcome_description, source_file FROM program_expenses "
+            "WHERE program_id IS NOT NULL"):
+        unit = reports[(pid, ed, fy, et)].setdefault((port, agency), [0, None])
+        unit[0] += amt
+        unit[1] = (name, port, agency, onum, odesc, src) if unit[1] is None else \
+            unit[1][:5] + (" | ".join(sorted(set(unit[1][5].split(" | ")) | {src})),)
+
+    est_rows = []
+    by_pid = defaultdict(list)
+    for (pid, ed, fy, et), per_unit in reports.items():
+        amt, metas = _combine_reports({k: (v[0], v[1]) for k, v in per_unit.items()})
+        m = metas[0]
+        agencies = " | ".join(sorted({x[2] for x in metas if x[2]})) or None
+        files = " | ".join(sorted({f for x in metas for f in x[5].split(" | ")}))
+        est_rows.append((pid, ed, seq[ed], fy, et, amt / 1000, m[0], m[1], agencies, m[3], m[4], files))
+        by_pid[pid].append({"edition": ed, "fiscal_year": fy, "estimate_type": et, "amount_thousands": amt,
+                            "meta": (m[0], m[1], agencies, m[3], m[4], files)})
+    con.executemany(f"INSERT INTO program_estimates VALUES ({','.join('?' * 12)})", est_rows)
+
+    series_rows = []
+    for pid, rows in by_pid.items():
+        rows.sort(key=lambda r: seq[r["edition"]])
+        meta = {(r["edition"], r["fiscal_year"], r["estimate_type"]): r["meta"] for r in rows}
+        for p in stitch_series(rows):
+            m = meta[(p["edition"], p["fiscal_year"], p["estimate_type"])]
+            series_rows.append((pid, p["fiscal_year"], p["amount_thousands"] / 1000, p["estimate_type"],
+                                int(p["estimate_type"] == "estimated_actual"), p["edition"], *m))
+    con.executemany(f"INSERT INTO program_expense_series VALUES ({','.join('?' * 12)})", series_rows)
+    for t in ("program_estimates", "program_expense_series"):
+        for col in ("fiscal_year", "portfolio", "agency"):
+            con.execute(f"CREATE INDEX idx_{t}_{col} ON {t}({col})")
+    return len(est_rows), len(series_rows)
+
+
+# ---------------------------------------------------------------------------
+# measures
+
+
+def _canon(s):
+    return (s.replace("–", "-").replace("—", "-").replace("‑", "-").replace("─", "-").replace("‐", "-")
+            .replace("’", "'").replace("‘", "'").strip())
+
+
+# "the 2023–24 MYEFO measure titled", "2022–23 October Budget measures titled",
+# "the 2019 Pre-election Economic and Fiscal Outlook measure titled".
+_CITED_EDITION_RE = re.compile(
+    r"(\d{4})\s*[-–]\s*(\d{2})\s+(March\s+|October\s+)?(Budget|MYEFO|Mid[- ]Year Economic and Fiscal Outlook)"
+    r"\s+measures?\s+titled", re.I)
+
+
+def build_measure_relations(con, seq):
+    """Each related-measure phrase in a write-up (measure_text_related),
+    resolved to a measure. The text usually names the edition right
+    before the title ("builds on the 2023-24 MYEFO measure titled X");
+    otherwise the latest earlier measure with that name is taken."""
+    con.executescript("""
+    DROP TABLE IF EXISTS measure_relations;
+    CREATE TABLE measure_relations (
+        measure_id          TEXT NOT NULL,
+        edition             TEXT NOT NULL,
+        related_measure_id  TEXT NOT NULL,
+        related_edition     TEXT NOT NULL,
+        related_measure_name TEXT NOT NULL,
+        relation            TEXT NOT NULL,  -- builds_on (cites an earlier measure) | built_on_by (cited by a later one)
+        resolved_by         TEXT NOT NULL   -- cited_edition | latest_earlier_name_match
+    );
+    """)
+    lookup = defaultdict(list)    # canon lower name -> [(edition, measure_id, name)]
+    for name, ed, mid in con.execute("SELECT measure_name, edition, measure_id FROM measure_text "
+                                     "UNION SELECT measure_name, edition, measure_id FROM measure_impacts"):
+        lookup[_canon(name).lower()].append((ed, mid, name))
+
+    rows = set()
+    for mid, ed, text, phrase in con.execute(
+            "SELECT t.measure_id, t.edition, t.full_measure_text, r.phrase FROM measure_text t "
+            "JOIN measure_text_related r ON r.measure_text_id = t.id"):
+        cands = [c for c in lookup.get(_canon(phrase).lower(), []) if c[1] != mid or c[0] != ed]
+        if not cands:
+            continue
+        cited = None
+        pos = _canon(text).lower().find(_canon(phrase).lower())
+        if pos > 0:
+            ms = list(_CITED_EDITION_RE.finditer(text[max(0, pos - 400):pos]))
+            if ms:
+                m = ms[-1]
+                kind = "MYEFO" if m.group(4).lower().startswith(("myefo", "mid")) else "Budget"
+                month = (m.group(3) or "").strip().capitalize()
+                cited = f"{m.group(1)}-{m.group(2)} {month + ' ' if month else ''}{kind}"
+        hit = next((c for c in cands if c[0] == cited), None)
+        how = "cited_edition"
+        if not hit:
+            earlier = [c for c in cands if seq.get(c[0], 0) < seq[ed]]
+            if not earlier:
+                continue
+            hit = max(earlier, key=lambda c: seq.get(c[0], 0))
+            how = "latest_earlier_name_match"
+        rows.add((mid, ed, hit[1], hit[0], hit[2], "builds_on", how))
+    names = {(mid, ed): n for mid, ed, n in con.execute(
+        "SELECT measure_id, edition, measure_name FROM measure_text "
+        "UNION SELECT measure_id, edition, measure_name FROM measure_impacts")}
+    back = {(r[2], r[3], r[0], r[1], names[(r[0], r[1])], "built_on_by", r[6]) for r in rows}
+    con.executemany("INSERT INTO measure_relations VALUES (?,?,?,?,?,?,?)", sorted(rows | back))
+    return len(rows)
+
+
+# Measure kind from its name (and opening sentence): how a measure relates
+# to existing funding. First match wins, in this order.
+_KINDS = [
+    ("reversal", r"\b(revers|not proceed|will not proceed|cessation|ceas|abolish|repeal)"),
+    ("deferral", r"\b(defer|delay|re-?profil|rephas)"),
+    ("saving", r"\b(saving|efficienc|reprioriti[sz]|reduc\w* (spending|funding)|offset|redirect|"
+               r"rationalis|streamlin\w* .*funding)"),
+    ("extension", r"\b(extend|extension|continu|ongoing|renew|maintain\w*|sustain\w*|next phase|"
+                  r"further \d+ years?|for a further)"),
+    ("additional_funding", r"\b(additional|supplementary|further funding|boost|increase\w* funding|"
+                           r"top[- ]up|expan|enhanc)"),
+]
+
+
+def measure_kind(name, first_sentence):
+    for text in (name, first_sentence or ""):
+        for kind, pat in _KINDS:
+            if re.search(pat, text, re.I):
+                return kind
+    return "new_or_other"
+
+
+_LINEAGE_STOP = {"and", "the", "of", "for", "to", "in", "a", "an", "on", "with", "further", "additional",
+                 "funding", "support", "supporting", "program", "measures", "measure", "new", "continued",
+                 "continuing", "extension", "improving", "strengthening", "investment", "investing", "package"}
+
+
+def _same_thread(a, b):
+    """Two measure names plausibly continue the same thing: the same title
+    before " - " ("Child Care Subsidy Reform - additional ..."), or enough
+    distinctive words in common."""
+    ha, hb = (re.split(r"\s+[-–—]\s+", _canon(x).lower())[0] for x in (a, b))
+    if ha == hb:
+        return True
+    wa, wb = ({w for w in re.findall(r"[a-z0-9]+", x.lower()) if w not in _LINEAGE_STOP and len(w) > 2}
+              for x in (a, b))
+    return bool(wa and wb) and len(wa & wb) / len(wa | wb) >= 0.34
+
+
+def _lineages(con, keys):
+    """Connected components over the citations that continue one thread ->
+    {(mid, ed): lineage_id}. Broad umbrella measures ("Strengthening
+    Medicare") are cited by dozens of unrelated measures; following every
+    citation would chain those into one meaningless blob. A citation joins
+    a lineage when the two names are related (_same_thread), or when it is
+    specific -- the citing measure cites at most two measures and the cited
+    one is cited by at most three."""
+    parent = {k: k for k in keys}
+
+    def find(k):
+        while parent[k] != k:
+            parent[k] = parent[parent[k]]
+            k = parent[k]
+        return k
+
+    links = con.execute("""SELECT r.measure_id, r.edition, r.related_measure_id, r.related_edition,
+                                  s1.measure_name, r.related_measure_name
+                           FROM measure_relations r JOIN measure_summary_names s1
+                             ON s1.measure_id = r.measure_id AND s1.edition = r.edition
+                           WHERE r.relation = 'builds_on'""").fetchall()
+    cites = Counter((a, ae) for a, ae, *_ in links)
+    cited = Counter((b, be) for _, _, b, be, *_ in links)
+    for a, ae, b, be, na, nb in links:
+        if not (_same_thread(na, nb) or (cites[(a, ae)] <= 2 and cited[(b, be)] <= 3)):
+            continue
+        if (a, ae) in parent and (b, be) in parent:
+            ra, rb = find((a, ae)), find((b, be))
+            if ra != rb:
+                parent[ra] = rb
+    groups = defaultdict(list)
+    for k in keys:
+        groups[find(k)].append(k)
+    out = {}
+    for members in groups.values():
+        lid = _pid(*sorted(f"{m}@{e}" for m, e in members)) if len(members) > 1 else None
+        for k in members:
+            out[k] = lid
+    return out
+
+
+def build_measure_summary(con, seq):
+    con.executescript("""
+    DROP TABLE IF EXISTS measure_summary;
+    CREATE TABLE measure_summary (
+        measure_id         TEXT NOT NULL,
+        edition            TEXT NOT NULL,
+        edition_seq        INTEGER NOT NULL,-- editions.seq; ORDER BY this for chronology
+        measure_name       TEXT NOT NULL,
+        measure_kind       TEXT NOT NULL,   -- extension | additional_funding | saving | deferral | reversal |
+                                            -- new_or_other (keyword-based on name and first sentence)
+        lineage_id         TEXT,            -- measures linked by "builds on" citations share this; NULL if none
+        portfolios         TEXT,            -- canonical portfolios, ' | '-separated
+        has_pbs_figures    INTEGER NOT NULL,-- 1 when agency-level figures exist (measure_impacts)
+        payments_net_m     REAL,            -- PBS: net change in payments, all agencies and years
+        payments_spend_m   REAL,            -- PBS: sum over agencies whose net payment change is positive
+        payments_saving_m  REAL,            -- PBS: sum over agencies whose net payment change is negative (<= 0)
+        receipts_net_m     REAL,            -- PBS: net change in receipts
+        spending_agencies  TEXT,            -- agencies with a net payment increase, largest first
+        saving_agencies    TEXT,            -- agencies with a net payment decrease, largest first
+        first_fiscal_year  TEXT,
+        last_fiscal_year   TEXT,
+        bp2_payments_m     REAL,            -- BP2 headline table: all payment rows incl. a receipt measure's
+                                            -- "related payments" ($m as published; excludes nfp)
+        bp2_receipts_m     REAL,            -- BP2 headline table: all receipt rows (incl. related receipts)
+        bp2_capital_m      REAL,
+        bp2_has_nfp        INTEGER,         -- 1 if some BP2 amounts are 'not for publication'
+        bp2_source_file    TEXT,            -- BP2/MYEFO PDF with the write-up
+        bp2_source_page    INTEGER,
+        PRIMARY KEY (measure_id, edition)
+    );
+    """)
+    by_agency = defaultdict(lambda: defaultdict(float))   # (mid, ed) -> agency -> net payment $m
+    receipts = defaultdict(float)
+    years = defaultdict(set)
+    ports = defaultdict(set)
+    names = {}
+    for mid, ed, name, port, ag, dr, fy, amt in con.execute(
+            "SELECT measure_id, edition, measure_name, portfolio, agency, direction, fiscal_year, amount_m "
+            "FROM measure_impacts"):
+        k = (mid, ed)
+        names[k] = name
+        if port:
+            ports[k].add(port)
+        years[k].add(fy)
+        if dr == "payment":
+            by_agency[k][ag] += amt
+        else:
+            receipts[k] += amt
+    bp2, first_sentence = {}, {}
+    for mid, ed, name, port, src, page, text, typ, total, nfp in con.execute("""
+            SELECT t.measure_id, t.edition, t.measure_name, t.portfolio, t.source_file, t.source_page,
+                   t.full_measure_text, f.impact_type,
+                   sum(CASE WHEN f.value_kind = 'numeric' THEN f.value_numeric_million END),
+                   max(f.value_raw = 'nfp')
+            FROM measure_text t LEFT JOIN measure_text_headline_financial f ON f.measure_text_id = t.id
+            GROUP BY t.id, f.impact_type"""):
+        k = (mid, ed)
+        names.setdefault(k, name)
+        if port:
+            ports[k].add(port)
+        e = bp2.setdefault(k, {"src": src, "page": page, "nfp": 0})
+        e["nfp"] = max(e["nfp"], nfp or 0)
+        if typ:
+            e[typ.lower()] = total
+        first_sentence[k] = re.split(r"(?<=\.)\s", (text or "").strip(), maxsplit=1)[0][:300]
+    con.execute("DROP TABLE IF EXISTS temp.measure_summary_names")
+    con.execute("CREATE TEMP TABLE measure_summary_names (measure_id TEXT, edition TEXT, measure_name TEXT)")
+    con.executemany("INSERT INTO temp.measure_summary_names VALUES (?,?,?)",
+                    [(m, e, n) for (m, e), n in names.items()])
+    lineage = _lineages(con, list(names))
+    rows = []
+    for k in names:
+        ag = by_agency.get(k, {})
+        spend = sorted(((a, v) for a, v in ag.items() if v > 0), key=lambda x: -x[1])
+        save = sorted(((a, v) for a, v in ag.items() if v < 0), key=lambda x: x[1])
+        has = k in years
+        b = bp2.get(k, {})
+        fmt = lambda xs: " | ".join(f"{a} ({v:+,.1f})" for a, v in xs) or None  # noqa: E731
+        rows.append((
+            k[0], k[1], seq[k[1]], names[k], measure_kind(names[k], first_sentence.get(k)), lineage.get(k),
+            " | ".join(sorted(ports[k])) or None, int(has),
+            round(sum(ag.values()), 3) if has else None,
+            round(sum(v for _, v in spend), 3) if has else None,
+            round(sum(v for _, v in save), 3) if has else None,
+            round(receipts.get(k, 0.0), 3) if has else None,
+            fmt(spend), fmt(save),
+            min(years[k]) if has else None, max(years[k]) if has else None,
+            b.get("payment"), b.get("receipt"), b.get("capital"), b.get("nfp") if b else None,
+            b.get("src"), b.get("page")))
+    con.executemany(f"INSERT INTO measure_summary VALUES ({','.join('?' * 22)})", rows)
+    con.execute("CREATE INDEX idx_ms_lineage ON measure_summary(lineage_id)")
+    return Counter(r[4] for r in rows), sum(1 for r in rows if r[5])
+
+
+# ---------------------------------------------------------------------------
+# schema guide
+
+SHOW, RAW, KEY, INTERNAL = "show", "raw", "key", "internal"
+GUIDE = {
+    "editions": ("Every edition in publication order. Edition strings don't sort chronologically -- "
+                 "ORDER BY seq.", {}),
+    "source_documents": ("Every ingested PBS/PAES workbook and Budget Paper PDF. Cite a figure by its "
+                         "source_file (and source_page for Budget Paper text).", {
+        "source_file": (KEY, "Bare filename; unique. Every table's source_file joins here."),
+        "original_filename": (RAW, "Name in the official download, before renaming for uniqueness."),
+        "document_type": (SHOW, "PBS (Portfolio Budget Statements), PAES (Portfolio Additional Estimates "
+                                "Statements, published with MYEFO), Budget Paper No. 2, MYEFO Appendix A."),
+        "portfolio": (SHOW, "Canonical portfolio name."),
+        "portfolio_raw": (RAW, "Folder name the file was filed under."),
+        "agency": (SHOW, "Full agency name."),
+        "agency_raw": (RAW, "Short name derived from the filename."),
+    }),
+    "programs": ("One row per real program. Name variants and portfolio moves are combined under one "
+                 "program_id. Start program questions here.", {
+        "program_id": (KEY, "Use with program_expense_series / program_estimates / measure_programs."),
+        "program_name": (SHOW, "Most recent name."),
+        "name_variants": (SHOW, "Every name it was published under."),
+        "combined_from": (SHOW, "Why several published programs were combined into this one."),
+    }),
+    "program_relations": ("Curated predecessor/successor programs: a different program doing the same job "
+                          "after a machinery-of-government change. Linked, not combined.", {}),
+    "program_expense_series": ("One figure per program per fiscal year: the most authoritative available "
+                               "(PAES actual > Budget estimated actual > revised estimate > latest Budget "
+                               "forecast). Use for spending over time and for totals by outcome, agency, "
+                               "portfolio or whole of government (group by the row's own portfolio/agency/"
+                               "outcome, which are as of that year).", {
+        "amount_m": (SHOW, "$m."),
+        "is_actual": (SHOW, "1 = a reported outcome; 0 = a forecast. Say which when you show it."),
+        "edition": (SHOW, "Edition the figure comes from -- cite with source_file."),
+    }),
+    "program_estimates": ("What each edition said about each program and fiscal year -- 'the estimates at "
+                          "each round'. One edition's rows are that round's budget picture; compare "
+                          "editions for how forecasts moved. Never SUM across editions.", {
+        "amount_m": (SHOW, "$m."),
+        "edition_seq": (KEY, "editions.seq; ORDER BY this."),
+    }),
+    "program_expenses": ("Raw program expense rows exactly as each PBS/PAES reported them. Prefer "
+                         "program_estimates / program_expense_series, which combine renamed and moved "
+                         "programs.", {
+        "portfolio": (SHOW, "Canonical portfolio name."),
+        "portfolio_raw": (RAW, "Portfolio as filed (folder name; corrected to the PAES portfolio when a "
+                               "program moved mid-year)."),
+        "agency": (SHOW, "Full agency name as published that edition."),
+        "agency_raw": (RAW, "Short name derived from the workbook filename."),
+        "program_id": (KEY, "programs.program_id."),
+        "program_number": (RAW, "Number within the agency's outcome structure; reused across years -- "
+                                "not an identifier."),
+        "estimate_type": (SHOW, "estimated_actual (outcome for a finished/closing year), revised_estimate "
+                                "(PAES mid-year update), budget (the edition's budget year), "
+                                "forward_estimate (later years)."),
+        "amount_m": (SHOW, "$m. Show this."),
+        "amount_thousands": (RAW, "$'000 as published in the workbook."),
+        "source_file": (KEY, "Workbook (source_documents.source_file)."),
+    }),
+    "measure_summary": ("One row per measure per edition: kind (extension, additional funding, saving...), "
+                        "lineage, who spends, who saves, net effect, Budget Paper headline totals and where "
+                        "the write-up is. Start here for questions about measures.", {
+        "measure_kind": (SHOW, "Keyword-based on the name and first sentence; a guide, not an official "
+                               "classification."),
+        "lineage_id": (KEY, "Measures connected by 'builds on' citations; ORDER BY edition_seq for the "
+                            "funding history."),
+        "payments_spend_m": (SHOW, "$m; agencies with a net payment increase."),
+        "payments_saving_m": (SHOW, "$m (negative); agencies with a net payment decrease."),
+        "bp2_payments_m": (SHOW, "$m from the Budget Paper's own table. Covers measures without PBS figures. "
+                                 "Excludes 'nfp' (not for publication) amounts -- see bp2_has_nfp."),
+    }),
+    "measure_relations": ("Measure-to-measure citations from Budget Paper write-ups ('builds on the "
+                          "2023-24 MYEFO measure titled X'), both directions.", {}),
+    "measure_impacts": ("Each agency's financial impact of a policy measure by fiscal year, from PBS/PAES "
+                        "Table 1.2, de-duplicated so each agency's money counts once. 2017-18 onward and not "
+                        "every edition; Budget Paper totals (measure_summary.bp2_*) cover all measures. Sign: "
+                        "payments +ve = more spending, -ve = a saving; receipts +ve = more revenue.", {
+        "portfolio": (SHOW, "Canonical portfolio of the workbook that reported it."),
+        "portfolio_raw": (RAW, "Folder the workbook was filed under."),
+        "agency": (SHOW, "Full agency name."),
+        "agency_raw": (RAW, "Agency string as typed in Table 1.2 (often a filename-derived code)."),
+        "agency_match": (INTERNAL, "How agency was resolved from agency_raw: source_file (the workbook's own "
+                                   "agency), alias (same-edition Table 1.1 name), alias_other_year, "
+                                   "source_file_fallback (raw was a row label, not an agency), unresolved."),
+        "direction": (SHOW, "payment | receipt."),
+        "amount_m": (SHOW, "$m."),
+        "amount_thousands": (RAW, "$'000 as published."),
+        "source_file": (KEY, "Workbook the row came from."),
+    }),
+    "measure_programs": ("Programs a measure touched, per agency. No amounts.", {
+        "agency": (SHOW, "Full agency name."),
+        "agency_raw": (RAW, "As typed in Table 1.2."),
+        "agency_match": (INTERNAL, "See measure_impacts.agency_match."),
+        "portfolio": (SHOW, "Canonical portfolio."),
+        "portfolio_raw": (RAW, "Folder the workbook was filed under."),
+        "program_id": (KEY, "programs.program_id; NULL when the program number didn't resolve."),
+        "program_name": (SHOW, "Resolved from program_number for that budget year; NULL if unresolved."),
+        "program_number": (RAW, "As published; reused across years."),
+        "is_departmental": (SHOW, "1 = the agency's own running costs for the measure."),
+    }),
+    "measure_text": ("Budget Paper No. 2 / MYEFO Appendix A write-up of each measure.", {
+        "portfolio": (SHOW, "Canonical portfolio."),
+        "portfolio_raw": (RAW, "Portfolio heading as printed."),
+        "source_file": (KEY, "PDF (source_documents.source_file)."),
+        "source_page": (SHOW, "Page in that PDF -- cite with source_file."),
+    }),
+    "measure_text_headline_financial": ("The Budget Paper's own financial table for each measure, $m as "
+                                        "published.", {
+        "value_numeric_million": (SHOW, "$m."),
+        "value_raw": (RAW, "Cell text as printed ('nfp' = not for publication, '-' = nil, '..' = under "
+                           "$50,000)."),
+    }),
+    "deflators": ("GDP deflator index; real $ (base year) = nominal $ * base index / year index.", {}),
+    "agency_aliases": ("Pipeline lookup: each workbook's Table 1.1 formal agency name vs its filename-"
+                       "derived short name. Use the agency columns elsewhere instead.", {}),
+}
+
+
+def build_schema_guide(con):
+    con.executescript("""
+    DROP TABLE IF EXISTS schema_guide;
+    CREATE TABLE schema_guide (
+        table_name   TEXT NOT NULL,
+        column_name  TEXT NOT NULL,   -- '' = the table itself
+        role         TEXT NOT NULL,   -- show | raw | key | internal | table
+        description  TEXT NOT NULL
+    );
+    """)
+    rows = []
+    for table, (desc, cols) in GUIDE.items():
+        rows.append((table, "", "table", desc))
+        rows += [(table, c, role, d) for c, (role, d) in cols.items()]
+    con.executemany("INSERT INTO schema_guide VALUES (?,?,?,?)", rows)
+
+
+def main():
+    con = sqlite3.connect(DB_PATH)
+    seq = build_editions(con)
+    build_deflators(con)
+    combined = build_programs(con, seq)
+    n_rel = build_program_relations(con)
+    n_est, n_series = build_program_figures(con, seq)
+    n_links = build_measure_relations(con, seq)
+    kinds, n_in_lineage = build_measure_summary(con, seq)
+    build_schema_guide(con)
+    con.commit()
+    con.execute("VACUUM")
+
+    print(f"editions               : {len(seq)}")
+    print(f"programs               : {sum(combined.values()):,} ({dict(combined)})")
+    print(f"program_relations      : {n_rel}")
+    print(f"program_estimates      : {n_est:,} rows")
+    print(f"program_expense_series : {n_series:,} rows")
+    unassigned = con.execute("SELECT count(*) FROM measure_programs WHERE program_name IS NOT NULL "
+                             "AND program_id IS NULL").fetchone()[0]
+    print(f"measure_programs w/o program_id : {unassigned:,}")
+    print(f"measure_relations      : {n_links:,} citations resolved")
+    print(f"measure_summary        : {sum(kinds.values()):,} ({dict(kinds)}); {n_in_lineage:,} in a lineage")
+    con.close()
+
+
+if __name__ == "__main__":
+    main()

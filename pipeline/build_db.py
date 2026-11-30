@@ -29,6 +29,7 @@ from collections import defaultdict
 
 from parse_pbs import parse_workbook, norm
 from patches import apply_patches
+from rename_source_files import original_name
 from patches.agency_name_overrides import OVERRIDES as AGENCY_NAME_OVERRIDES
 from patches.program_name_overrides import OVERRIDES as PROGRAM_NAME_OVERRIDES
 from portfolio_aliases import canon_portfolio
@@ -72,6 +73,9 @@ AGENCY_STRIP = re.compile(
                                            # Treasury) spell it out in full instead --
                                            # "October 2022-23 PBS - AEC.xlsx" -- left
                                            # dangling as "October AEC" otherwise.
+    | \bmarch\b                           # The other 2022-23 Budget -- added to
+                                           # filenames by rename_source_files.py so
+                                           # the bare name says which Budget it is.
     | \bstatements?\b
     | \bsatements?\b                      # Every 2025-26 Budget filename in this
                                            # batch misspells "Statement" as "Satement"
@@ -95,7 +99,8 @@ AGENCY_ROUTING_NOTE_RE = re.compile(r"^for\s+finance\s*[-–]\s*", re.I)
 
 
 def clean_agency(filename):
-    override = AGENCY_NAME_OVERRIDES.get(os.path.basename(filename))
+    # Keyed by the official download's filename -- see rename_source_files.py.
+    override = AGENCY_NAME_OVERRIDES.get(original_name(filename))
     if override is not None:
         return override
     stem = os.path.splitext(os.path.basename(filename))[0]
@@ -144,7 +149,7 @@ _EXTS = ("*.xlsx", "*.XLSX", "*.xls", "*.xlsm", "*.xlsb")
 
 
 # Source workbooks that duplicate another file and must not be ingested,
-# relative to data/pbs. Each is a second copy of an agency's workbook
+# relative to data/pbs, by official filename (see rename_source_files.py). Each is a second copy of an agency's workbook
 # whose tables and figures match the kept copy exactly (confirmed by
 # comparing every parsed program row); ingesting both counted that
 # agency twice in any total, and a misfiled copy also attributed it to
@@ -165,7 +170,8 @@ _PBS_ROOT = os.path.join(ROOT, "data/pbs")
 
 
 def is_excluded_source(path):
-    return os.path.relpath(path, _PBS_ROOT) in EXCLUDED_SOURCE_FILES
+    rel = os.path.relpath(path, _PBS_ROOT)
+    return os.path.join(os.path.dirname(rel), original_name(path)) in EXCLUDED_SOURCE_FILES
 
 
 def _glob_workbooks(directory):
@@ -311,16 +317,19 @@ _PROGRAM_EXPENSES_TABLE = """
         id                  INTEGER PRIMARY KEY,
         edition             TEXT NOT NULL,   -- e.g. '2025-26 Budget'
         budget_year         TEXT NOT NULL,   -- e.g. '2025-26'
-        portfolio           TEXT NOT NULL,
-        agency              TEXT NOT NULL,
+        portfolio           TEXT,            -- canonical portfolio (normalise_db.py) -- show this
+        portfolio_raw       TEXT NOT NULL,   -- as filed: folder name, corrected to PAES on a mid-year move
+        agency              TEXT,            -- full agency name (normalise_db.py) -- show this
+        agency_raw          TEXT NOT NULL,   -- short name derived from the workbook filename
         outcome_number      INTEGER NOT NULL,
         outcome_description TEXT,
         program_number      TEXT NOT NULL,   -- e.g. '1.1'
         program_name        TEXT,
         fiscal_year         TEXT NOT NULL,   -- the FY the amount refers to
         estimate_type       TEXT NOT NULL,   -- estimated_actual | revised_estimate | budget | forward_estimate
-        amount_thousands    INTEGER NOT NULL,
-        source_file         TEXT NOT NULL,
+        amount_thousands    INTEGER NOT NULL,-- $'000 as published
+        amount_m            REAL,            -- $m (normalise_db.py) -- show this
+        source_file         TEXT NOT NULL,   -- bare workbook filename (source_documents)
         sheet_name          TEXT
     )
 """
@@ -328,8 +337,8 @@ _PROGRAM_EXPENSES_TABLE = """
 
 def create_schema(con):
     con.executescript(f"DROP TABLE IF EXISTS program_expenses; CREATE TABLE {_PROGRAM_EXPENSES_TABLE};")
-    for col in ("estimate_type", "portfolio", "agency", "program_name",
-                "fiscal_year", "budget_year"):
+    for col in ("estimate_type", "portfolio", "portfolio_raw", "agency", "agency_raw",
+                "program_name", "fiscal_year", "budget_year", "source_file"):
         con.execute(f"CREATE INDEX idx_pe_{col} ON program_expenses({col});")
 
 
@@ -338,8 +347,8 @@ def ensure_schema(con):
     rather than DROP + CREATE -- used by a scoped (--only) run, which must
     never wipe rows outside the files it's actually re-ingesting."""
     con.executescript(f"CREATE TABLE IF NOT EXISTS {_PROGRAM_EXPENSES_TABLE};")
-    for col in ("estimate_type", "portfolio", "agency", "program_name",
-                "fiscal_year", "budget_year"):
+    for col in ("estimate_type", "portfolio", "portfolio_raw", "agency", "agency_raw",
+                "program_name", "fiscal_year", "budget_year", "source_file"):
         con.execute(f"CREATE INDEX IF NOT EXISTS idx_pe_{col} ON program_expenses({col});")
 
 
@@ -375,7 +384,7 @@ def normalize_program_name_casing(con):
     after every file's own rows are already inserted.
     """
     rows = con.execute(
-        "select distinct edition, budget_year, portfolio, program_name "
+        "select distinct edition, budget_year, portfolio_raw, program_name "
         "from program_expenses where program_name is not null"
     ).fetchall()
 
@@ -400,7 +409,7 @@ def normalize_program_name_casing(con):
                 continue
             con.execute(
                 "update program_expenses set program_name = ? "
-                "where program_name = ? and portfolio = ?",
+                "where program_name = ? and portfolio_raw = ?",
                 (canonical, name, portfolio),
             )
             renamed += 1
@@ -462,7 +471,7 @@ def normalize_portfolio_via_myefo(con):
     already-normalized casing) -- same pattern as that function.
     """
     rows = con.execute(
-        "select edition, budget_year, portfolio, program_name, program_number "
+        "select edition, budget_year, portfolio_raw, program_name, program_number "
         "from program_expenses where program_name is not null"
     ).fetchall()
 
@@ -500,8 +509,8 @@ def normalize_portfolio_via_myefo(con):
             if not (numbers & myefo_numbers):
                 continue
             cur = con.execute(
-                "update program_expenses set portfolio = ? "
-                "where edition = ? and program_name = ? and portfolio = ?",
+                "update program_expenses set portfolio_raw = ? "
+                "where edition = ? and program_name = ? and portfolio_raw = ?",
                 (myefo_portfolio_canon, edition, name, portfolio),
             )
             updated += cur.rowcount
@@ -550,6 +559,7 @@ def main(only=None):
         file_count += 1
         agency = clean_agency(path)
         by = budget_year(edition)
+        source_file = os.path.basename(path)
         try:
             recs = parse_workbook(path)
         except Exception as e:
@@ -565,7 +575,7 @@ def main(only=None):
             # ingested rows before reinserting, so rerunning the same
             # --only doesn't duplicate rows the way it would in full-
             # rebuild mode (where the whole table was already dropped).
-            con.execute("DELETE FROM program_expenses WHERE source_file = ?", (rel,))
+            con.execute("DELETE FROM program_expenses WHERE source_file = ?", (source_file,))
         # Occasionally a source workbook mislabels a line (e.g. reuses a
         # program name inside a different program's block), producing two
         # conflicting amounts for the same key. Keep the first (top-to-
@@ -591,7 +601,7 @@ def main(only=None):
             seen[key] = r["amount_thousands"]
             con.execute(
                 """INSERT INTO program_expenses
-                   (edition, budget_year, portfolio, agency, outcome_number,
+                   (edition, budget_year, portfolio_raw, agency_raw, outcome_number,
                     outcome_description, program_number, program_name,
                     fiscal_year, estimate_type, amount_thousands,
                     source_file, sheet_name)
@@ -600,7 +610,7 @@ def main(only=None):
                  r["outcome_description"], r["program_number"],
                  PROGRAM_NAME_OVERRIDES.get((rec_agency, r["program_name"]), r["program_name"]),
                  r["fiscal_year"], r["estimate_type"],
-                 r["amount_thousands"], rel, r.get("sheet_name")))
+                 r["amount_thousands"], source_file, r.get("sheet_name")))
             inserted += 1
     con.commit()
 

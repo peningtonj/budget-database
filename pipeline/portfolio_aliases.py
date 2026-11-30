@@ -76,6 +76,10 @@ PORTFOLIO_ALIASES = {
     "DCCEEW": "Climate Change, Energy, the Environment and Water",
     "ENVIRONMENT": "Environment",
     "ENVIRONMENT AND ENERGY": "Environment and Energy",
+    # Abbreviated folder names for the same department (2022-23 October
+    # Budget, 2023-24 Budget).
+    "Climate Change": "Climate Change, Energy, the Environment and Water",
+    "Climate Change, Energy and Water": "Climate Change, Energy, the Environment and Water",
     # Communications
     "COMMUNICATIONS": "Communications",
     "COMMUNICATIONS AND THE ARTS": "Communications and the Arts",
@@ -113,10 +117,13 @@ PORTFOLIO_ALIASES = {
     "Foreign Affairs & Trade": "Foreign Affairs and Trade",
     "Foreign Affiars and Trade": "Foreign Affairs and Trade",
     "Foriegn Affairs & Trade": "Foreign Affairs and Trade",
+    "FAT": "Foreign Affairs and Trade",  # 2026-27 Budget folder
     # Health
     "HEALTH": "Health",
+    "HD&A": "Health, Disability and Ageing",  # 2026-27 Budget folder
     # Home Affairs / Immigration
     "HOME AFFAIRS": "Home Affairs",
+    "HA": "Home Affairs",  # 2026-27 Budget folder
     "IMMIGRATION AND BORDER PROTECTION": "Immigration and Border Protection",
     # Human Services
     "HUMAN SERVICES": "Human Services",
@@ -125,6 +132,8 @@ PORTFOLIO_ALIASES = {
     "INDUSTRY": "Industry",
     "DISER": "Industry, Science, Energy and Resources",
     "INDUSTRY, INNOVATION AND SCIENCE": "Industry, Innovation and Science",
+    "INDUSTRY AND SCIENCE": "Industry and Science",
+    "IS&R": "Industry, Science and Resources",  # 2026-27 Budget folder
     # Unlike Agriculture/Health/Industry's own genuinely-different-era
     # names (see this dict's own docstring), these two are just the same
     # department's full official name spelled out in full for one
@@ -156,9 +165,18 @@ PORTFOLIO_ALIASES = {
     "Prime Minister & Cabinet": "Prime Minister and Cabinet",
     "PRIME MINISTER AND CABINET": "Prime Minister and Cabinet",
     # Parliament
-    "PARL": "Parliament",
-    "PARLIAMENT": "Parliament",
+    "PARL": "Parliamentary Departments",
+    "PARLIAMENT": "Parliamentary Departments",
     "Parliamentary Departments - Department of Parliamentary Services": "Parliamentary Departments",
+    # Some editions file each parliamentary department in a folder named
+    # after the department itself rather than the portfolio.
+    "Parl": "Parliamentary Departments",
+    "Parliament": "Parliamentary Departments",
+    "Parliamentary Services": "Parliamentary Departments",
+    "Department of Parliamentary Services": "Parliamentary Departments",
+    "Department of the House of Representatives": "Parliamentary Departments",
+    "Department of the Senate": "Parliamentary Departments",
+    "Parliamentary Budget Office": "Parliamentary Departments",
     # Social Services
     "SOCIAL SERVICES": "Social Services",
     "Social Services (Human Services)": "Social Services",

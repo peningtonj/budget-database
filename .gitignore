@@ -18,8 +18,11 @@ data/
 # binary DB in git history. Regenerate locally (from the repo root) via:
 #   python3 pipeline/build_db.py && python3 pipeline/build_measures_db.py &&
 #   python3 pipeline/build_bp2_db.py && python3 pipeline/build_agency_aliases.py &&
+#   python3 pipeline/dedupe_measure_impacts.py && python3 pipeline/normalise_db.py &&
+#   python3 pipeline/derive_db.py &&
 #   backend/.venv/bin/python pipeline/build_measure_embeddings.py
 programs.db
+programs.db-journal
 chroma_measures/
 chroma_measures.tar.gz
 

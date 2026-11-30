@@ -20,7 +20,6 @@ from .models import (
     ProgramExpense,
 )
 from .serializers import MeasureImpactSerializer
-from .related_programs import find_related
 
 # Portfolio canonicalization (PORTFOLIO_ALIASES, canon_portfolio) lives in
 # the pipeline/portfolio_aliases module, not here -- build_db.py (a
@@ -31,6 +30,7 @@ from .related_programs import find_related
 # it's added explicitly -- backend/measures/views.py -> backend/measures
 # -> backend -> repo root is parents[2], then into pipeline/.
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "pipeline"))
+from related_programs import find_related  # noqa: E402
 from portfolio_aliases import (
     PORTFOLIO_ALIASES as _PORTFOLIO_ALIASES,
     canon_portfolio as _canon_portfolio,
@@ -39,73 +39,16 @@ from portfolio_aliases import (
 
 BUDGET_YEAR_RE = re.compile(r"(\d{4}-\d{2})")
 
-# The latest ingested Budget edition -- its own "budget" and "forward_estimate"
-# rows are the government's most up to date prediction for years not yet
-# covered by an estimated_actual. Update this each time a newer Budget is
-# ingested into program_expenses.
-LATEST_BUDGET_EDITION = "2026-27 Budget"
-
-# 2022-23 October Budget is the one edition whose own estimated_actual is
-# never used -- not preferred over another edition's for the same fiscal
-# year, and not even used as a last-resort fallback when no other edition
-# covers that year for a given program (confirmed superseded once normal
-# annual reporting resumed with the 2023-24 Budget; if a program's own
-# portfolio/outcome happened to change right at that boundary, a genuine
-# blank for that year is more honest than borrowing a since-superseded
-# figure). Shared by _stitch_series and program_estimate_history's own
-# actual_series below -- keep both in sync with this, not a local copy.
-#
-# 2022-23 MYEFO is excluded for the same reason: it sits inside that exact
-# same turbulent portfolio-transition window (the 2022 election's mid-year
-# machinery-of-government changes), and its own "Actual expenses" column
-# restates 2021-22 a *third* time -- confirmed via direct inspection
-# (ACQSC "Quality Aged Care Services": $202.3m March Budget / $173.1m
-# October Budget / $121.2m MYEFO; ADHA "Digital Health": $305.8m / $323.3m
-# / $238.0m) that its figures are yet another, still-lower restatement,
-# not a settling-down toward one stable number. It would otherwise win the
-# _stitch_series dict-overwrite race for that one row despite being
-# chronologically last: `.order_by("edition")` sorts "2022-23 MYEFO"
-# *before* "2022-23 March Budget" (ASCII 'Y' < 'a'), the one case where
-# alphabetical order doesn't already match chronological order the way it
-# does for every other year's Budget-then-MYEFO pair (and March-then-
-# October within this same year). Only its estimated_actual contribution
-# is excluded -- its own revised_estimate for 2022-23 itself is unaffected
-# (EXCLUDED_ACTUAL_EDITIONS is never consulted for that tier).
-EXCLUDED_ACTUAL_EDITIONS = {"2022-23 October Budget", "2022-23 MYEFO"}
-
-
-def _is_myefo_edition(edition):
-    return edition.endswith("MYEFO")
-
-
-# Four tiers of accuracy for a given fiscal year's own program-expense
-# figure, most authoritative first -- both "actual" tiers (1 and 2) outrank
-# the same year's own in-year forecast (3): an actual claim, even a
-# Budget's own near-year-end guess, is more reliable than a mid-year
-# revision. Between the two actual tiers, a *later* MYEFO/PAES edition's
-# own restatement of a now-closed year ("Actual expenses") outranks the
-# earlier Budget edition's own claim for that same year ("Estimated
-# actual") -- the later restatement, made with more of that year's real
-# accounts settled, wins.
-#
-# (1) estimated_actual from a MYEFO/PAES edition ("Actual expenses" --
-#     that year's own following MYEFO restating it as closed).
-# (2) estimated_actual from a Budget edition ("Estimated actual" -- that
-#     year's own following Budget's claim, used only when tier 1 doesn't
-#     exist for that year yet).
-# (3) revised_estimate -- that same year's own PAES/MYEFO mid-year update
-#     to its Budget-time forecast (only some agencies publish one --
-#     build_db.py ingests it from data/pbs/MYEFO alongside the Budget-only
-#     estimated_actual/budget/forward_estimate rows it's always ingested).
-# (4) budget/forward_estimate -- the latest *Budget* edition's own
-#     forecast (never a MYEFO's -- see program_estimate_history's own
-#     vintages, which are Budget-only for the same reason: a MYEFO's own
-#     forward estimates aren't wanted here), for a year nothing more
-#     authoritative has reported on yet.
-#
-# _stitch_series and program_estimate_history's own actual_series both
-# apply exactly this tiering (tiers 1-3 only, for actual_series -- see its
-# own docstring) -- keep any change to the ordering in sync across both.
+# Which figure to show per fiscal year (the four-tier ordering, the
+# excluded 2022-23 editions, the latest Budget edition) is shared with the
+# ingest pipeline, which precomputes it per program into
+# program_expense_series -- see pipeline/series.py.
+from series import (  # noqa: E402
+    EXCLUDED_ACTUAL_EDITIONS,
+    LATEST_BUDGET_EDITION,
+    is_myefo_edition as _is_myefo_edition,
+    stitch_series as _stitch_series,
+)
 
 
 _PORTFOLIO_VARIANTS = {}
@@ -256,90 +199,6 @@ def _display_agency(agency, edition):
     return formal_name or agency
 
 
-def _stitch_series(rows, latest_edition=LATEST_BUDGET_EDITION):
-    """rows: dicts with fiscal_year, estimate_type, edition, amount_thousands
-    -- possibly several rows sharing the same (fiscal_year, estimate_type,
-    edition), e.g. one per program when aggregating a whole agency or
-    outcome, which get summed first. Then, per fiscal year, the four-tier
-    accuracy order documented above the EXCLUDED_ACTUAL_EDITIONS/tiering
-    comment: a MYEFO/PAES edition's own estimated_actual ("Actual
-    expenses") first; else a Budget edition's own estimated_actual
-    ("Estimated actual"); else that same year's own revised_estimate (a
-    PAES/MYEFO mid-year update, only some agencies publish one); else
-    latest_edition's own budget/forward_estimate. Shared by program_profile,
-    portfolio_profile, and agency_outcome_profile below.
-
-    Callers MUST pass `rows` ordered by edition -- excluding
-    EXCLUDED_ACTUAL_EDITIONS (module-level, above) from ever contributing
-    an estimated_actual figure settles the one real case *within* the
-    MYEFO tier or the Budget tier where two editions both claim the same
-    fiscal_year's estimated_actual, so there's nothing left to overwrite
-    there; order still matters for the final budget/forward_estimate
-    fallback pass (must land on latest_edition specifically), so every
-    call site below keeps `.order_by("edition")` regardless.
-
-    2022-23 October Budget and 2022-23 March Budget both claim 2021-22's
-    estimated_actual (within the Budget tier); 2022-23 MYEFO and (via the
-    following year) 2023-24 MYEFO both eventually touch nearby years too --
-    see EXCLUDED_ACTUAL_EDITIONS above for why 2022-23 October Budget's and
-    2022-23 MYEFO's own figures are never used at all, not even as a last
-    resort. No equivalent exclusion exists for revised_estimate: only one
-    MYEFO/PAES edition ever reports a revised_estimate for a given fiscal
-    year (its own current year), so there's no analogous double-claim to
-    resolve.
-    """
-    summed = defaultdict(int)
-    for r in rows:
-        summed[(r["fiscal_year"], r["estimate_type"], r["edition"])] += r[
-            "amount_thousands"
-        ]
-
-    by_fiscal_year = {}
-    # Tier 1: a MYEFO/PAES edition's own "Actual expenses".
-    for (fy, etype, ed), amt in summed.items():
-        if etype == "estimated_actual" and _is_myefo_edition(ed) and ed not in EXCLUDED_ACTUAL_EDITIONS:
-            by_fiscal_year[fy] = {
-                "fiscal_year": fy,
-                "estimate_type": etype,
-                "edition": ed,
-                "amount_thousands": amt,
-            }
-    # Tier 2: a Budget edition's own "Estimated actual".
-    for (fy, etype, ed), amt in summed.items():
-        if (
-            fy not in by_fiscal_year
-            and etype == "estimated_actual"
-            and not _is_myefo_edition(ed)
-            and ed not in EXCLUDED_ACTUAL_EDITIONS
-        ):
-            by_fiscal_year[fy] = {
-                "fiscal_year": fy,
-                "estimate_type": etype,
-                "edition": ed,
-                "amount_thousands": amt,
-            }
-    # Tier 3: that same year's own revised_estimate.
-    for (fy, etype, ed), amt in summed.items():
-        if fy not in by_fiscal_year and etype == "revised_estimate":
-            by_fiscal_year[fy] = {
-                "fiscal_year": fy,
-                "estimate_type": etype,
-                "edition": ed,
-                "amount_thousands": amt,
-            }
-    # Tier 4: latest_edition's own budget/forward_estimate.
-    for (fy, etype, ed), amt in summed.items():
-        if fy not in by_fiscal_year and ed == latest_edition:
-            by_fiscal_year[fy] = {
-                "fiscal_year": fy,
-                "estimate_type": etype,
-                "edition": ed,
-                "amount_thousands": amt,
-            }
-
-    return sorted(by_fiscal_year.values(), key=lambda r: r["fiscal_year"])
-
-
 @api_view(["GET"])
 def measure_detail(request):
     """?name=<measure_name>&edition=<edition> -> one measure's full profile:
@@ -487,6 +346,21 @@ def _build_measure_detail(measure_name, edition):
     }
 
 
+def _meta_row(rows):
+    """The row whose outcome number/description a program page shows: the
+    latest Budget edition's, but some 2026-27 Budget workbooks don't yield
+    an outcome description, so fall back to the latest row for the same
+    outcome that has one."""
+    meta = next((r for r in rows if r["edition"] == LATEST_BUDGET_EDITION), rows[-1])
+    if meta.get("outcome_description"):
+        return meta
+    described = [r for r in rows if r.get("outcome_description")
+                 and r["outcome_number"] == meta["outcome_number"]]
+    if described:
+        return dict(meta, outcome_description=max(described, key=lambda r: r["edition"])["outcome_description"])
+    return meta
+
+
 @api_view(["GET"])
 def program_profile(request):
     """?program_name=<name>&portfolio=<portfolio> -> one program's
@@ -550,9 +424,7 @@ def program_profile(request):
         return Response({"detail": "not found"}, status=404)
 
     series = _stitch_series(rows)
-    meta = next(
-        (r for r in rows if r["edition"] == LATEST_BUDGET_EDITION), rows[-1]
-    )
+    meta = _meta_row(rows)
 
     return Response(
         {
@@ -697,9 +569,7 @@ def program_estimate_history(request):
         for fy, (etype, amt) in sorted(actual_by_fy.items())
     ]
 
-    meta = next(
-        (r for r in rows if r["edition"] == LATEST_BUDGET_EDITION), rows[-1]
-    )
+    meta = _meta_row(rows)
 
     return Response(
         {

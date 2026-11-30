@@ -1,0 +1,104 @@
+"""Pure-function checks for the ingest normalisation: source-file renaming,
+agency-name matching, and the per-year figure selection."""
+from __future__ import annotations
+
+import os
+
+from build_db import clean_agency
+from normalise_db import _NOT_AN_AGENCY_RE, _is_abbrev, _key
+from rename_source_files import _paper_name, _workbook_name
+from series import stitch_series
+
+
+def test_workbook_names_gain_year_and_document_type() -> None:
+    assert _workbook_name("2017-18 Budget", "ACARA.xlsx") == "2017-18 PBS ACARA.xlsx"
+    assert _workbook_name("2019-20 MYEFO", "ACCC - clean.xlsx") == "2019-20 PAES ACCC - clean.xlsx"
+    assert _workbook_name("2021-22 Budget", "2021-22 Budget ANSTO.xlsx") == "2021-22 PBS Budget ANSTO.xlsx"
+
+
+def test_descriptive_workbook_names_are_left_alone() -> None:
+    for edition, name in [
+        ("2017-18 MYEFO", "ASIC PAES 2017-18.xlsx"),
+        ("2024-25 Budget", "2024-25 PB Statement - ACMA.xlsx"),
+        ("2019-20 Budget", "2019-20_PBS_Excel_Tables_FFMA - clean.xlsx"),
+        ("2017-18 Budget", "2017-18 PBS - Agriculture  without titles.xlsx"),  # double space kept
+    ]:
+        assert _workbook_name(edition, name) == name
+
+
+def test_2022_23_budgets_are_told_apart() -> None:
+    assert _workbook_name("2022-23 March Budget", "2022-23 PBS Treasury.xlsx") == "2022-23 March PBS Treasury.xlsx"
+    assert _workbook_name("2022-23 October Budget", "2022-23 OCT PBS - ACARA.xlsx") == "2022-23 OCT PBS - ACARA.xlsx"
+    assert (_workbook_name("2022-23 October Budget", "2022-23_Infra_PBS_15_NGA.xlsx")
+            == "October 2022-23_Infra_PBS_15_NGA.xlsx")
+
+
+def test_renaming_never_changes_the_derived_agency() -> None:
+    for edition, name in [
+        ("2017-18 Budget", "ACARA.xlsx"),
+        ("2021-22 Budget", "2021-22 Budget ANSTO.xlsx"),
+        ("2022-23 March Budget", "2022-23 PBS Treasury.xlsx"),
+        ("2022-23 October Budget", "2022-23_Infra_PBS_15_NGA.xlsx"),
+    ]:
+        assert clean_agency(os.path.join("x", _workbook_name(edition, name))) == clean_agency(os.path.join("x", name))
+
+
+def test_budget_paper_names() -> None:
+    assert _paper_name("2026-27 Budget", "2026-27 Budget.pdf") == "2026-27 Budget Paper No. 2.pdf"
+    assert _paper_name("2023-24 MYEFO", "2023-24 MYEFO .pdf") == "2023-24 MYEFO.pdf"
+
+
+def test_agency_key_ignores_presentation() -> None:
+    assert _key("Office of the Inspector-General of Aged Care") == _key("Office of the Inspector General of Aged Care")
+    assert _key("1. Department of the Treasury") == _key("Department of Treasury")
+    assert _key("Attorney-General’s Department") == _key("Attorney-General's Department")
+    assert _key("TREASURY") == _key("Treasury")
+
+
+def test_abbreviations_are_not_display_names() -> None:
+    assert _is_abbrev("NDIA") and _is_abbrev("PM&C") and _is_abbrev("SAus")
+    assert not _is_abbrev("Comcare") and not _is_abbrev("Services Australia")
+
+
+def test_row_labels_are_not_agencies() -> None:
+    for label in ["Administered receipt/payment",
+                  "Reducing Spending on Consultants, Contractors and Labour Hire — One Year Extension (b)",
+                  "Supplementary Funding for the Australian Pesticides and Veterinary Medicines Authority"]:
+        assert _NOT_AN_AGENCY_RE.search(label)
+    for agency in ["Services Australia", "Department of Health, Disability and Ageing", "ATO"]:
+        assert not _NOT_AN_AGENCY_RE.search(agency)
+
+
+def _row(fy, etype, edition, amt):
+    return {"fiscal_year": fy, "estimate_type": etype, "edition": edition, "amount_thousands": amt}
+
+
+def test_stitch_series_prefers_actuals_then_latest_budget() -> None:
+    rows = [
+        _row("2023-24", "budget", "2023-24 Budget", 100),
+        _row("2023-24", "revised_estimate", "2023-24 MYEFO", 110),
+        _row("2023-24", "estimated_actual", "2024-25 Budget", 120),
+        _row("2023-24", "estimated_actual", "2024-25 MYEFO", 125),
+        _row("2026-27", "budget", "2025-26 Budget", 300),
+        _row("2026-27", "budget", "2026-27 Budget", 310),
+    ]
+    got = {r["fiscal_year"]: (r["estimate_type"], r["edition"], r["amount_thousands"]) for r in stitch_series(rows)}
+    assert got["2023-24"] == ("estimated_actual", "2024-25 MYEFO", 125)
+    assert got["2026-27"] == ("budget", "2026-27 Budget", 310)
+
+
+def test_stitch_series_skips_superseded_2022_23_actuals() -> None:
+    rows = [
+        _row("2021-22", "estimated_actual", "2022-23 March Budget", 200),
+        _row("2021-22", "estimated_actual", "2022-23 October Budget", 180),
+        _row("2021-22", "estimated_actual", "2022-23 MYEFO", 120),
+    ]
+    assert stitch_series(rows)[0]["edition"] == "2022-23 March Budget"
+
+
+def test_stitch_series_ignores_a_zero_restatement() -> None:
+    rows = [
+        _row("2020-21", "estimated_actual", "2021-22 Budget", 14_080_500),
+        _row("2020-21", "estimated_actual", "2021-22 MYEFO", 0),
+    ]
+    assert stitch_series(rows)[0]["amount_thousands"] == 14_080_500

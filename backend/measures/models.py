@@ -7,12 +7,19 @@ class ProgramExpense(models.Model):
     Portfolio -> Agency -> Outcome -> Program -> fiscal year -> amount.
     program_name is the stable cross-year identifier (not program_number,
     which gets reused for different programs across years).
+
+    The API's portfolio/agency fields read the *_raw columns -- the source's
+    own spelling, which every lookup in views.py was written against. The
+    display-ready values normalise_db.py fills are exposed as
+    *_normalised (and amount_m, $m) for callers that want them.
     """
 
     edition = models.TextField()
     budget_year = models.TextField()
-    portfolio = models.TextField()
-    agency = models.TextField()
+    portfolio = models.TextField(db_column="portfolio_raw")
+    portfolio_normalised = models.TextField(db_column="portfolio", null=True)
+    agency = models.TextField(db_column="agency_raw")
+    agency_normalised = models.TextField(db_column="agency", null=True)
     outcome_number = models.IntegerField()
     outcome_description = models.TextField(null=True)
     program_number = models.TextField()
@@ -20,6 +27,7 @@ class ProgramExpense(models.Model):
     fiscal_year = models.TextField()
     estimate_type = models.TextField()
     amount_thousands = models.IntegerField()
+    amount_m = models.FloatField(null=True)
     source_file = models.TextField()
     sheet_name = models.TextField(null=True)
 
@@ -30,16 +38,20 @@ class ProgramExpense(models.Model):
 
 class MeasureImpact(models.Model):
     """Mirrors measure_impacts: one row per (measure, agency, direction,
-    fiscal year) with the combined $ profile for that group."""
+    fiscal year) with the combined $ profile for that group. See
+    ProgramExpense for the *_raw / *_normalised split."""
 
     measure_id = models.TextField()  # stable 8-digit id, see build_measures_db.py
     edition = models.TextField()
     measure_name = models.TextField()
-    portfolio = models.TextField()
-    agency = models.TextField()
+    portfolio = models.TextField(db_column="portfolio_raw")
+    portfolio_normalised = models.TextField(db_column="portfolio", null=True)
+    agency = models.TextField(db_column="agency_raw")
+    agency_normalised = models.TextField(db_column="agency", null=True)
     direction = models.TextField()  # 'payment' | 'receipt'
     fiscal_year = models.TextField()
     amount_thousands = models.IntegerField()
+    amount_m = models.FloatField(null=True)
     source_file = models.TextField()
 
     class Meta:
@@ -58,8 +70,10 @@ class MeasureProgram(models.Model):
     measure_id = models.TextField()
     edition = models.TextField()
     measure_name = models.TextField()
-    portfolio = models.TextField()
-    agency = models.TextField()
+    portfolio = models.TextField(db_column="portfolio_raw")
+    portfolio_normalised = models.TextField(db_column="portfolio", null=True)
+    agency = models.TextField(db_column="agency_raw")
+    agency_normalised = models.TextField(db_column="agency", null=True)
     direction = models.TextField()
     program_number = models.TextField()
     is_departmental = models.BooleanField()
@@ -109,7 +123,8 @@ class MeasureText(models.Model):
     measure_id = models.TextField()  # stable 8-digit id, see measure_id.py
     measure_name = models.TextField()
     edition = models.TextField()
-    portfolio = models.TextField()
+    portfolio = models.TextField(db_column="portfolio_raw")
+    portfolio_normalised = models.TextField(db_column="portfolio", null=True)
     document_section = models.TextField()  # 'payment' | 'receipt' | 'capital'
     source_page = models.IntegerField()
     full_measure_text = models.TextField()

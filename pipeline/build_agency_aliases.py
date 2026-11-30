@@ -124,7 +124,7 @@ def create_schema(con):
         portfolio    TEXT NOT NULL,
         formal_name  TEXT NOT NULL,   -- from the agency's own Table 1.1 title
         short_name   TEXT NOT NULL,   -- clean_agency(path) -- matches program_expenses.agency
-        source_file  TEXT NOT NULL
+        source_file  TEXT NOT NULL    -- bare workbook filename (source_documents)
     );
     CREATE INDEX idx_alias_formal ON agency_aliases(budget_year, formal_name);
     """)
@@ -151,7 +151,7 @@ def main():
                 portfolio,
                 formal_name,
                 clean_agency(path),
-                os.path.relpath(path, ROOT),
+                os.path.basename(path),
             ),
         )
         found += 1

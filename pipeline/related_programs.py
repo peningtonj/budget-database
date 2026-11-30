@@ -27,6 +27,10 @@ text similarity, completely unrelated). Add a new group here only after
 checking, the same way: do the edition ranges actually meet cleanly with
 no overlap, and is there a real, citable reason (an abolition, a merger)
 for the name to have changed.
+
+Lives in pipeline/ (dependency-free) so derive_db.py can load it into
+program_relations; backend/measures/views.py imports it from here, the
+same way it imports portfolio_aliases.
 """
 
 RELATED_PROGRAM_GROUPS = [

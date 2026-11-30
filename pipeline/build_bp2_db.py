@@ -16,7 +16,7 @@ also mix Arial/Helvetica and TimesNewRomanPSMT/"Times New Roman" font
 naming depending on which tool generated that year's PDF -- see
 _is_plain_sans()/_is_bullet_word() in parse_bp2.py.
 
-2014-15 Budget.pdf alone is excluded: its "PART N: ... MEASURES"
+2014-15 Budget Paper No. 2.pdf alone is excluded: its "PART N: ... MEASURES"
 divider uses a more extreme drop-cap effect than
 normalize_portfolio_heading() repairs -- the first-letter-of-each-word
 portion and the rest-of-word portion land far enough apart vertically
@@ -62,20 +62,20 @@ DB_PATH = os.path.join(ROOT, "programs.db")
 # minus ".pdf", stray whitespace trimmed) so a future join lines up
 # without another normalization pass.
 EDITIONS = [
-    # 2014-15 Budget.pdf deliberately omitted -- see module docstring.
-    (os.path.join(ROOT, "data/papers/Budget/2015-16 Budget.pdf"), "2015-16 Budget"),
-    (os.path.join(ROOT, "data/papers/Budget/2016-17 Budget.pdf"), "2016-17 Budget"),
-    (os.path.join(ROOT, "data/papers/Budget/2017-18 Budget.pdf"), "2017-18 Budget"),
-    (os.path.join(ROOT, "data/papers/Budget/2018-19 Budget.pdf"), "2018-19 Budget"),
-    (os.path.join(ROOT, "data/papers/Budget/2019-20 Budget.pdf"), "2019-20 Budget"),
-    (os.path.join(ROOT, "data/papers/Budget/2020-21 Budget.pdf"), "2020-21 Budget"),
-    (os.path.join(ROOT, "data/papers/Budget/2021-22 Budget.pdf"), "2021-22 Budget"),
-    (os.path.join(ROOT, "data/papers/Budget/2022-23 March Budget.pdf"), "2022-23 March Budget"),
-    (os.path.join(ROOT, "data/papers/Budget/2022-23 October Budget.pdf"), "2022-23 October Budget"),
-    (os.path.join(ROOT, "data/papers/Budget/2023-24 Budget.pdf"), "2023-24 Budget"),
-    (os.path.join(ROOT, "data/papers/Budget/2024-25 Budget.pdf"), "2024-25 Budget"),
-    (os.path.join(ROOT, "data/papers/Budget/2025-26 Budget.pdf"), "2025-26 Budget"),
-    (os.path.join(ROOT, "data/papers/Budget/2026-27 Budget.pdf"), "2026-27 Budget"),
+    # 2014-15 Budget Paper No. 2.pdf deliberately omitted -- see module docstring.
+    (os.path.join(ROOT, "data/papers/Budget/2015-16 Budget Paper No. 2.pdf"), "2015-16 Budget"),
+    (os.path.join(ROOT, "data/papers/Budget/2016-17 Budget Paper No. 2.pdf"), "2016-17 Budget"),
+    (os.path.join(ROOT, "data/papers/Budget/2017-18 Budget Paper No. 2.pdf"), "2017-18 Budget"),
+    (os.path.join(ROOT, "data/papers/Budget/2018-19 Budget Paper No. 2.pdf"), "2018-19 Budget"),
+    (os.path.join(ROOT, "data/papers/Budget/2019-20 Budget Paper No. 2.pdf"), "2019-20 Budget"),
+    (os.path.join(ROOT, "data/papers/Budget/2020-21 Budget Paper No. 2.pdf"), "2020-21 Budget"),
+    (os.path.join(ROOT, "data/papers/Budget/2021-22 Budget Paper No. 2.pdf"), "2021-22 Budget"),
+    (os.path.join(ROOT, "data/papers/Budget/2022-23 March Budget Paper No. 2.pdf"), "2022-23 March Budget"),
+    (os.path.join(ROOT, "data/papers/Budget/2022-23 October Budget Paper No. 2.pdf"), "2022-23 October Budget"),
+    (os.path.join(ROOT, "data/papers/Budget/2023-24 Budget Paper No. 2.pdf"), "2023-24 Budget"),
+    (os.path.join(ROOT, "data/papers/Budget/2024-25 Budget Paper No. 2.pdf"), "2024-25 Budget"),
+    (os.path.join(ROOT, "data/papers/Budget/2025-26 Budget Paper No. 2.pdf"), "2025-26 Budget"),
+    (os.path.join(ROOT, "data/papers/Budget/2026-27 Budget Paper No. 2.pdf"), "2026-27 Budget"),
     (os.path.join(ROOT, "data/papers/MYEFO/2014-15 MYEFO.pdf"), "2014-15 MYEFO"),
     (os.path.join(ROOT, "data/papers/MYEFO/2015-16 MYEFO.pdf"), "2015-16 MYEFO"),
     (os.path.join(ROOT, "data/papers/MYEFO/2016-17 MYEFO.pdf"), "2016-17 MYEFO"),
@@ -84,7 +84,7 @@ EDITIONS = [
     (os.path.join(ROOT, "data/papers/MYEFO/2019-20 MYEFO.pdf"), "2019-20 MYEFO"),
     (os.path.join(ROOT, "data/papers/MYEFO/2020-21 MYEFO.pdf"), "2020-21 MYEFO"),
     (os.path.join(ROOT, "data/papers/MYEFO/2021-22 MYEFO.pdf"), "2021-22 MYEFO"),
-    (os.path.join(ROOT, "data/papers/MYEFO/2023-24 MYEFO .pdf"), "2023-24 MYEFO"),
+    (os.path.join(ROOT, "data/papers/MYEFO/2023-24 MYEFO.pdf"), "2023-24 MYEFO"),
     (os.path.join(ROOT, "data/papers/MYEFO/2024-25 MYEFO.pdf"), "2024-25 MYEFO"),
     (os.path.join(ROOT, "data/papers/MYEFO/2025-26 MYEFO.pdf"), "2025-26 MYEFO"),
 ]
@@ -103,11 +103,12 @@ def create_schema(con):
             measure_id         TEXT NOT NULL,   -- stable 8-digit id, see measure_id.py
             measure_name       TEXT NOT NULL,
             edition            TEXT NOT NULL,
-            portfolio          TEXT NOT NULL,   -- display only, not part of the lookup key
+            portfolio          TEXT,            -- canonical portfolio (normalise_db.py) -- show this
+            portfolio_raw      TEXT NOT NULL,   -- portfolio heading as printed; not part of the lookup key
             document_section   TEXT NOT NULL,   -- 'payment' | 'receipt' | 'capital'
             source_page        INTEGER NOT NULL,
             full_measure_text  TEXT NOT NULL,
-            source_file        TEXT NOT NULL,
+            source_file        TEXT NOT NULL,   -- bare PDF filename (source_documents)
             UNIQUE (measure_name, edition)
         );
 
@@ -154,13 +155,13 @@ def main():
     inserted = 0
     skipped_dupes = []
     for pdf_path, edition in EDITIONS:
-        rel = os.path.relpath(pdf_path, ROOT)
+        rel = os.path.basename(pdf_path)
         records = extract_measure_records(pdf_path)
         for rec in records:
             try:
                 cur = con.execute(
                     """INSERT INTO measure_text
-                       (measure_id, measure_name, edition, portfolio, document_section,
+                       (measure_id, measure_name, edition, portfolio_raw, document_section,
                         source_page, full_measure_text, source_file)
                        VALUES (?,?,?,?,?,?,?,?)""",
                     (
