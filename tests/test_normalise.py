@@ -7,6 +7,7 @@ import os
 from build_db import clean_agency
 from normalise_db import _NOT_AN_AGENCY_RE, _is_abbrev, _key
 from rename_source_files import _paper_name, _workbook_name
+from derive_db import _overlap_kind, fold, name_similarity
 from series import stitch_series
 
 
@@ -102,3 +103,26 @@ def test_stitch_series_ignores_a_zero_restatement() -> None:
         _row("2020-21", "estimated_actual", "2021-22 MYEFO", 0),
     ]
     assert stitch_series(rows)[0]["amount_thousands"] == 14_080_500
+
+
+def test_program_names_fold_and_compare() -> None:
+    assert fold("Reasonable & Necessary Support for Participants") == fold("Reasonable and necessary support for participants")
+    assert name_similarity("Reducing Australia's greenhouse gas emissions",
+                           "Reduce Australia's greenhouse gas emissions") >= 0.5
+    assert name_similarity("Air Transport", "Surface Transport") < 0.5
+
+
+def _unit(eds, forecasts=()):
+    return {"eds": set(eds), "forecasts": set(forecasts or eds)}
+
+
+def test_handover_is_sequential_not_concurrent() -> None:
+    # Old department restates past figures (no forecasts) in the handover edition.
+    old, new = _unit({1, 2, 3, 4}, {1, 2, 3}), _unit({4, 5, 6})
+    assert _overlap_kind(old, new)[0] == "sequential"
+    # A one-edition restatement nested inside the successor's run.
+    assert _overlap_kind(_unit({5}, set()), _unit({5, 6, 7}))[0] == "sequential"
+
+
+def test_side_by_side_programs_are_concurrent() -> None:
+    assert _overlap_kind(_unit({3, 4, 5, 6}), _unit({4, 5, 6, 7}))[0] == "concurrent"

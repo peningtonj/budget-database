@@ -15,9 +15,13 @@ from scratch each run.
                            each such family gets one program_id, written
                            back to program_expenses.program_id and
                            measure_programs.program_id.
-  program_relations        curated successor programs (related_programs.py):
-                           different programs doing the same job, linked
-                           but not merged.
+  program_units            each program stream exactly as published
+                           (name, portfolio, agency) and its edition range.
+  program_links            how units relate, with confidence and evidence:
+                           name variants, moves and renames (merged into
+                           one program by default); same-named programs run
+                           side by side, curated and candidate successors
+                           (linked, not merged -- combine on purpose).
   program_estimates        each edition's own figures for each program and
                            fiscal year -- "what did each round say".
   program_expense_series   one figure per program and fiscal year, the most
@@ -111,10 +115,20 @@ def build_deflators(con):
 
 # ---------------------------------------------------------------------------
 # program identity
+#
+# A "unit" is one program stream exactly as published: a (program name,
+# portfolio, agency) triple, across every edition that reports it. Units
+# are linked when the evidence says they're the same program -- a name
+# variant, a move between portfolios or departments, a rename -- and a
+# program is a set of units joined by high-confidence links. Everything
+# else (two agencies each running a same-named program, a hand-checked
+# successor, a possible successor) is recorded as a link but not merged,
+# so a reader -- or an LLM -- can see the evidence and combine on purpose.
 
 # Labels several agencies each use for their own, unrelated programs.
 _GENERIC_RE = re.compile(r"^(program support|other administered|departmental|administered|"
                          r"cross[- ]outcome|corporate|enabling services)", re.I)
+_NAME_STOP = {"and", "the", "of", "for", "to", "in", "a", "an", "on", "with", "program", "programs"}
 
 
 def fold(name):
@@ -125,27 +139,313 @@ def fold(name):
     return re.sub(r"\s+", " ", s).strip()
 
 
+def _stems(name):
+    return {w[:5] for w in fold(name).split() if w not in _NAME_STOP}
+
+
+def name_similarity(a, b):
+    """Word overlap on crude stems: 'Reducing ... emissions' ~ 'Reduce ... emissions'."""
+    sa, sb = _stems(a), _stems(b)
+    return len(sa & sb) / len(sa | sb) if sa and sb else 0.0
+
+
 def _pid(*parts):
     return hashlib.sha1("|".join(parts).encode()).hexdigest()[:8]
 
 
-def build_programs(con, seq):
-    """Assign program_id to every program_expenses row.
+def _overlap_kind(a, b):
+    """How two units' edition sets relate: 'concurrent' when both still
+    forecast non-zero amounts (budget year or forward years) in two or
+    more of the same editions -- side by side, not a handover; else
+    'sequential' -- one ends where the other begins, overlapping only
+    where the old portfolio restates past figures (sometimes for several
+    editions, e.g. Transport Security after the December 2017 move to Home
+    Affairs) -- or 'gap' when one starts well after the other ends."""
+    ea, eb = a["eds"], b["eds"]
+    shared = ea & eb
+    both_forecast = {e for e in shared if e in a["forecasts"] and e in b["forecasts"]}
+    if len(both_forecast) >= 2:
+        return "concurrent", shared
+    if shared:
+        first, second = sorted((a, b), key=lambda u: (min(u["eds"]), max(u["eds"])))
+        inner = len(first["eds"]) <= 2 or len(second["eds"]) <= 2
+        if max(first["eds"]) <= max(second["eds"]) or inner:
+            return "sequential", shared
+        return "concurrent", shared
+    gap = max(min(ea), min(eb)) - min(max(ea), max(eb)) - 1
+    return ("sequential" if gap <= 2 else "gap"), shared
 
-    Rows whose names fold to the same key are one program, across
-    portfolios too -- a program that moves keeps its name -- unless the
-    name runs concurrently in two portfolios in more than one edition.
-    Those are several agencies each running their own part (the Clean
-    Energy Regulator's and the department's "Reducing Australia's
-    greenhouse gas emissions"; the submarine program across Defence, ASA
-    and others), so they're split per agency, which follows each part
-    through portfolio renames. One shared edition is just a handover (NDIS
-    in 2025-26 MYEFO). Generic labels ("Program Support for Outcome 1")
-    are always split per agency."""
+
+def build_programs(con, seq):
+    con.executescript("""
+    DROP TABLE IF EXISTS program_units;
+    CREATE TABLE program_units (
+        unit_id         TEXT PRIMARY KEY,  -- one stream as published: (program_name, portfolio, agency)
+        program_id      TEXT NOT NULL,     -- the program it's part of (programs.program_id)
+        program_name    TEXT NOT NULL,     -- exactly as published
+        portfolio       TEXT NOT NULL,
+        agency          TEXT,
+        first_edition   TEXT NOT NULL,
+        last_edition    TEXT NOT NULL,
+        n_editions      INTEGER NOT NULL,
+        first_fiscal_year TEXT,
+        last_fiscal_year  TEXT
+    );
+    DROP TABLE IF EXISTS program_links;
+    CREATE TABLE program_links (
+        unit_id          TEXT NOT NULL,
+        other_unit_id    TEXT NOT NULL,
+        program_id       TEXT NOT NULL,
+        other_program_id TEXT NOT NULL,
+        link_type        TEXT NOT NULL,  -- name_variant | moved | renamed (merged when high confidence);
+                                         -- concurrent_same_name | curated_successor | candidate_successor
+        merged           INTEGER NOT NULL, -- 1 = combined into one program by default
+        confidence       TEXT NOT NULL,  -- high | medium | low
+        evidence         TEXT NOT NULL   -- why, in words
+    );
+    DROP TABLE IF EXISTS program_relations;
+    """)
+    for t in ("program_expenses", "measure_programs"):
+        cols = {r[1] for r in con.execute(f"PRAGMA table_info({t})")}
+        if "program_id" not in cols:
+            con.execute(f"ALTER TABLE {t} ADD COLUMN program_id TEXT")
+            con.execute(f"CREATE INDEX idx_{t}_program_id ON {t}(program_id)")
+
+    rows = con.execute("""SELECT program_name, portfolio, agency, edition, outcome_number, program_number,
+                                 min(fiscal_year), max(fiscal_year)
+                          FROM program_expenses WHERE program_name IS NOT NULL AND portfolio IS NOT NULL
+                          GROUP BY 1, 2, 3, 4""").fetchall()
+    units = {}
+    for name, port, agency, ed, onum, pnum, fy_lo, fy_hi in rows:
+        key = (name, port, agency)
+        u = units.setdefault(key, {"key": key, "uid": _pid(name, port, agency or ""), "eds": set(),
+                                   "by_ed": {}, "fy_lo": fy_lo, "fy_hi": fy_hi})
+        u["eds"].add(seq[ed])
+        u.setdefault("forecasts", set())
+        u["by_ed"][seq[ed]] = (onum, pnum)
+        u["fy_lo"], u["fy_hi"] = min(u["fy_lo"], fy_lo), max(u["fy_hi"], fy_hi)
+    ed_name = {v: k for k, v in seq.items()}
+    # $m by (unit, edition, fiscal year), for amount continuity between a
+    # program that ends and one that begins.
+    amounts = defaultdict(dict)   # (unit key, edition seq) -> {fiscal year: $m}
+    for name, port, agency, ed, fy, amt in con.execute(
+            "SELECT program_name, portfolio, agency, edition, fiscal_year, sum(amount_m) FROM program_expenses "
+            "WHERE program_name IS NOT NULL AND portfolio IS NOT NULL GROUP BY 1, 2, 3, 4, 5"):
+        amounts[((name, port, agency), seq[ed])][fy] = amt
+    for name, port, agency, ed in con.execute(
+            "SELECT DISTINCT program_name, portfolio, agency, edition FROM program_expenses "
+            "WHERE program_name IS NOT NULL AND portfolio IS NOT NULL "
+            "AND estimate_type IN ('budget', 'forward_estimate') AND amount_thousands != 0"):
+        units[(name, port, agency)]["forecasts"].add(seq[ed])
+
+    links = []   # (unit a, unit b, type, merged, confidence, evidence)
+    agency_eds = defaultdict(set)    # agency -> editions it reports anything in
+    for u in units.values():
+        agency_eds[u["key"][2]] |= u["eds"]
+
+    def continuity(a, b):
+        """How alike a's last edition's figures and b's first edition's are,
+        over the fiscal years both cover: (0..1, n years), or (None, 0)."""
+        fa = amounts.get((a["key"], max(a["eds"])), {})
+        fb = amounts.get((b["key"], min(b["eds"])), {})
+        pairs = [(fa[fy], fb[fy]) for fy in fa if fy in fb]
+        if not pairs:
+            return None, 0
+        sa_, sb_ = sum(abs(x) for x, _ in pairs), sum(abs(y) for _, y in pairs)
+        return (1 - abs(sa_ - sb_) / max(sa_, sb_) if max(sa_, sb_) else 1.0), len(pairs)
+
+    def span(u):
+        lo, hi = ed_name[min(u["eds"])], ed_name[max(u["eds"])]
+        return lo if lo == hi else f"{lo} to {hi}"
+
+    def describe(a, b):
+        (na, pa, aa), (nb, pb, ab) = a["key"], b["key"]
+        bits = []
+        if pa != pb:
+            bits.append(f"portfolio {pa} -> {pb}")
+        if aa != ab:
+            bits.append(f"agency {aa} -> {ab}")
+        if na != nb:
+            bits.append(f"name '{na}' -> '{nb}'")
+        return "; ".join(bits)
+
+    # Same name (after folding): one program unless reported side by side.
+    by_fold = defaultdict(list)
+    for u in units.values():
+        by_fold[fold(u["key"][0])].append(u)
+    for k, us in by_fold.items():
+        generic = bool(_GENERIC_RE.match(k))
+        us.sort(key=lambda u: (min(u["eds"]), max(u["eds"])))
+        for i, a in enumerate(us):
+            for b in us[i + 1:]:
+                same_place = a["key"][1:] == b["key"][1:]
+                if generic and not same_place:
+                    continue           # every agency's own "Program Support" -- unrelated
+                kind, shared = _overlap_kind(a, b)
+                first, second = sorted((a, b), key=lambda u: min(u["eds"]))
+                if kind == "concurrent":
+                    links.append((a, b, "concurrent_same_name", 0, "high",
+                                  f"{describe(first, second)}: both forecast spending in the same editions "
+                                  f"({ed_name[min(shared)]} to {ed_name[max(shared)]}) -- separate programs "
+                                  f"that share a name; sum them for the combined total"))
+                elif kind == "sequential":
+                    t = "name_variant" if same_place else "moved"
+                    at = (f", both reported in {', '.join(ed_name[e] for e in sorted(shared))} (handover)"
+                          if shared else "")
+                    ev = f"{describe(first, second)}: reported {span(first)}, then {span(second)}{at}"
+                    # A different agency picking up the same name while the
+                    # old agency carries on reporting other programs could be
+                    # a second agency's own share starting as another's ends
+                    # (the submarine program) -- then the amounts must carry
+                    # on. An agency that was renamed or abolished stops
+                    # reporting, which is evidence enough of a move.
+                    old_agency = first["key"][2]
+                    if (t == "moved" and old_agency != second["key"][2]
+                            and max(agency_eds.get(old_agency, {0})) > max(first["eds"]) + 1):
+                        close, n = continuity(first, second)
+                        ev += f"; amounts {close:.0%} alike over {n} shared years" if n else "; no shared years"
+                        if close is None or close < 0.5:
+                            links.append((first, second, "candidate_successor", 0, "medium", ev))
+                            continue
+                    links.append((first, second, t, 1, "high", ev))
+                else:
+                    links.append((first, second, "candidate_successor", 0, "medium",
+                                  f"same name, {describe(first, second)}, but reported again only after a gap "
+                                  f"({ed_name[max(first['eds'])]} -> {ed_name[min(second['eds'])]})"))
+
+    # Different names: a program that ends, and one that starts in the same
+    # agency or portfolio from just after the old one's first edition up to
+    # two editions after its last -- the new name can appear before the old
+    # one's last appearance (DCCEEW's Budget workbooks said "Reduce
+    # Australia's greenhouse gas emissions" from 2023-24 while its PAES
+    # still said "Reducing ..."). Strong evidence (same agency, outcome and
+    # program number, similar name, not forecasting side by side) -> a
+    # rename, merged; weaker -> a candidate successor for a reader to judge.
+    first_seq = min(seq.values())
+    last_seq = max(seq.values())
+    starts = defaultdict(list)
+    for u in units.values():
+        if min(u["eds"]) > first_seq:
+            starts[min(u["eds"])].append(u)
+    # Units already carried on by a merged link to a unit that runs later.
+    continues = {x["uid"] if max(x["eds"]) < max(y["eds"]) else y["uid"]
+                 for x, y, t, m, *_ in links if m and max(x["eds"]) != max(y["eds"])}
+    for a in units.values():
+        end = max(a["eds"])
+        if end >= last_seq or a["uid"] in continues:
+            continue
+        cands = []
+        for s0 in range(min(a["eds"]) + 1, end + 3):
+            for b in starts.get(s0, []):
+                if b is a or fold(b["key"][0]) == fold(a["key"][0]) or max(b["eds"]) <= end:
+                    continue
+                if _overlap_kind(a, b)[0] == "concurrent":
+                    continue
+                if b["key"][2] != a["key"][2] and b["key"][1] != a["key"][1]:
+                    continue
+                sim = name_similarity(a["key"][0], b["key"][0])
+                oa, na_ = a["by_ed"][end]
+                ob, nb_ = b["by_ed"][min(b["eds"])]
+                same_outcome, same_number = oa == ob, na_ == nb_
+                same_agency = a["key"][2] == b["key"][2]
+                # amount continuity: what a's last edition forecast vs what b first reported, same years
+                close, n_pairs = continuity(a, b)
+                close = close or 0.0
+                score = 0.45 * sim + 0.2 * same_outcome + 0.15 * same_number + 0.2 * close
+                ev = (f"{describe(a, b)}: reported {span(a)}, then {span(b)}; name similarity "
+                      f"{sim:.2f}; outcome {'same' if same_outcome else 'different'}; program number "
+                      f"{'same' if same_number else 'different'}"
+                      + (f"; amounts {close:.0%} alike over {n_pairs} shared years" if n_pairs else ""))
+                if same_agency and same_outcome and same_number and sim >= 0.5:
+                    cands.append((2, score, (a, b, "renamed", 1, "high", ev)))
+                elif score >= 0.45 and sim >= 0.25:
+                    cands.append((1, score, (a, b, "candidate_successor", 0,
+                                             "medium" if score >= 0.6 else "low", ev)))
+        cands.sort(key=lambda c: (c[0], c[1]), reverse=True)
+        if cands and cands[0][0] == 2:
+            links.append(cands[0][2])
+            cands = cands[1:]
+        links += [c[2] for c in cands[:3] if c[0] == 1]
+
+    # Programs: units joined by merged links.
+    parent = {u["uid"]: u["uid"] for u in units.values()}
+
+    def find(x):
+        while parent[x] != x:
+            parent[x] = parent[parent[x]]
+            x = parent[x]
+        return x
+
+    # Join in order of confidence, never putting two units that forecast
+    # side by side into one program -- a chain of moves and renames could
+    # otherwise connect separate programs (the submarine program's
+    # agencies) indirectly.
+    comp = {u["uid"]: [u] for u in units.values()}
+    order = {"name_variant": 0, "moved": 1, "renamed": 2}
+    for i, (a, b, t, merged, conf, ev) in sorted(enumerate(links), key=lambda x: order.get(x[1][2], 9)):
+        if not merged:
+            continue
+        ra, rb = find(a["uid"]), find(b["uid"])
+        if ra == rb:
+            continue
+        if any(_overlap_kind(x, y)[0] == "concurrent" for x in comp[ra] for y in comp[rb]):
+            links[i] = (a, b, t, 0, "medium", ev + " -- not merged: it would join programs reported side by side")
+            continue
+        parent[ra] = rb
+        comp[rb] += comp.pop(ra)
+    members = defaultdict(list)
+    for u in units.values():
+        members[find(u["uid"])].append(u)
+    pid_of_unit = {}
+    for ms in members.values():
+        earliest = min(ms, key=lambda u: (min(u["eds"]), u["uid"]))
+        n, p, a = earliest["key"]
+        pid = _pid(fold(n), p, a or "")
+        for u in ms:
+            pid_of_unit[u["uid"]] = pid
+
+    # Curated successors (related_programs.py), linked not merged.
+    by_name_port = defaultdict(list)
+    for u in units.values():
+        by_name_port[(u["key"][0], u["key"][1])].append(u)
+    for g in RELATED_PROGRAM_GROUPS:
+        group = [us[0] for m in g["programs"] for us in [by_name_port.get((m["program_name"], m["portfolio"]))] if us]
+        group.sort(key=lambda u: min(u["eds"]))
+        for a, b in zip(group, group[1:]):
+            if pid_of_unit[a["uid"]] != pid_of_unit[b["uid"]]:
+                links.append((a, b, "curated_successor", 0, "high", g["note"]))
+
+    # A non-merged link inside one program says nothing new.
+    links = [lk for lk in links if lk[3] or pid_of_unit[lk[0]["uid"]] != pid_of_unit[lk[1]["uid"]]]
+    con.executemany("INSERT INTO program_units VALUES (?,?,?,?,?,?,?,?,?,?)", [
+        (u["uid"], pid_of_unit[u["uid"]], *u["key"], ed_name[min(u["eds"])], ed_name[max(u["eds"])],
+         len(u["eds"]), u["fy_lo"], u["fy_hi"]) for u in units.values()])
+    con.executemany("INSERT INTO program_links VALUES (?,?,?,?,?,?,?,?)", [
+        (a["uid"], b["uid"], pid_of_unit[a["uid"]], pid_of_unit[b["uid"]], t, m, c, ev)
+        for a, b, t, m, c, ev in links])
+    con.executemany("UPDATE program_expenses SET program_id = ? "
+                    "WHERE program_name = ? AND portfolio = ? AND agency IS ?",
+                    [(pid_of_unit[u["uid"]], *u["key"]) for u in units.values()])
+    # measure_programs: the unit with the same name/portfolio/agency; else
+    # the one program that name/portfolio belongs to.
+    by_np = defaultdict(set)
+    for u in units.values():
+        by_np[u["key"][:2]].add(pid_of_unit[u["uid"]])
+    updates = []
+    for n, p, a in con.execute("SELECT DISTINCT program_name, portfolio, agency FROM measure_programs "
+                               "WHERE program_name IS NOT NULL").fetchall():
+        u = units.get((n, p, a))
+        pid = pid_of_unit[u["uid"]] if u else (next(iter(by_np[(n, p)])) if len(by_np.get((n, p), ())) == 1
+                                                else None)
+        if pid:
+            updates.append((pid, n, p, a))
+    con.executemany("UPDATE measure_programs SET program_id = ? "
+                    "WHERE program_name = ? AND portfolio = ? AND agency IS ?", updates)
+
     con.executescript("""
     DROP TABLE IF EXISTS programs;
     CREATE TABLE programs (
-        program_id      TEXT PRIMARY KEY,  -- stable across rebuilds (hash of the name key)
+        program_id      TEXT PRIMARY KEY,  -- stable across rebuilds (hash of its earliest unit)
         program_name    TEXT NOT NULL,     -- most recent name -- show this
         portfolio       TEXT NOT NULL,     -- most recent portfolio
         agency          TEXT,              -- most recent agency
@@ -154,113 +454,37 @@ def build_programs(con, seq):
         first_fiscal_year TEXT,
         last_fiscal_year  TEXT,
         last_edition    TEXT,              -- latest edition that reports the program
-        name_variants   TEXT,              -- every name it was published under, ' | '-separated
+        n_units         INTEGER NOT NULL,  -- published streams combined (program_units)
+        name_variants   TEXT,              -- every name it was published under, newest first
         portfolios      TEXT,              -- every portfolio it sat in, oldest first
-        combined_from   TEXT NOT NULL      -- single | name_variants | portfolio_changed (moved, or the
-                                       -- portfolio was renamed) | name_variants+portfolio_changed
+        combined_from   TEXT NOT NULL      -- single, or the merged link types: name_variant / moved / renamed
     );
     """)
-    for t in ("program_expenses", "measure_programs"):
-        cols = {r[1] for r in con.execute(f"PRAGMA table_info({t})")}
-        if "program_id" not in cols:
-            con.execute(f"ALTER TABLE {t} ADD COLUMN program_id TEXT")
-            con.execute(f"CREATE INDEX idx_{t}_program_id ON {t}(program_id)")
-
-    units = con.execute("""SELECT DISTINCT program_name, portfolio, agency, edition FROM program_expenses
-                           WHERE program_name IS NOT NULL AND portfolio IS NOT NULL""").fetchall()
-    concurrent = defaultdict(Counter)   # fold key -> {edition: n portfolios}
-    ports_by = defaultdict(set)
-    for name, port, agency, ed in units:
-        ports_by[(fold(name), ed)].add(port)
-    for (k, ed), ps in ports_by.items():
-        if len(ps) > 1:
-            concurrent[k][ed] = len(ps)
-
-    def program_key(name, port, agency):
-        k = fold(name)
-        if _GENERIC_RE.match(k):
-            return _pid(k, port, agency or "")
-        if len(concurrent.get(k, ())) > 1:
-            return _pid(k, "agency", agency or "")
-        return _pid(k)
-
-    # Curated successor groups name programs by (name, portfolio).
-    key_of = {}
-    for name, port, agency, ed in units:
-        key_of[(name, port, agency)] = program_key(name, port, agency)
-    con.executemany("UPDATE program_expenses SET program_id = ? "
-                    "WHERE program_name = ? AND portfolio = ? AND agency IS ?",
-                    [(pid, n, p, a) for (n, p, a), pid in key_of.items()])
-    # measure_programs: same key from its resolved name/portfolio/agency;
-    # fall back to (name, portfolio) when the agency spelling differs.
-    by_name_port = defaultdict(set)
-    for (n, p, a), pid in key_of.items():
-        by_name_port[(n, p)].add(pid)
-    mp = con.execute("SELECT DISTINCT program_name, portfolio, agency FROM measure_programs "
-                     "WHERE program_name IS NOT NULL").fetchall()
-    updates = []
-    for n, p, a in mp:
-        pid = key_of.get((n, p, a))
-        if not pid and len(by_name_port.get((n, p), ())) == 1:
-            pid = next(iter(by_name_port[(n, p)]))
-        if pid:
-            updates.append((pid, n, p, a))
-    con.executemany("UPDATE measure_programs SET program_id = ? "
-                    "WHERE program_name = ? AND portfolio = ? AND agency IS ?", updates)
-
-    rows = con.execute("""SELECT program_id, program_name, portfolio, agency, outcome_number,
-                                 outcome_description, edition, min(fiscal_year), max(fiscal_year)
-                          FROM program_expenses WHERE program_id IS NOT NULL
-                          GROUP BY program_id, program_name, portfolio, agency, edition""").fetchall()
-    by_pid = defaultdict(list)
-    for r in rows:
-        by_pid[r[0]].append(r)
+    merged_types = defaultdict(set)
+    for a, b, t, m, *_ in links:
+        if m:
+            merged_types[pid_of_unit[a["uid"]]].add(t)
     out = []
-    for pid, rs in by_pid.items():
-        rs.sort(key=lambda r: seq[r[6]])
-        last = rs[-1]
-        names = list(dict.fromkeys(r[1] for r in reversed(rs)))
-        ports = list(dict.fromkeys(r[2] for r in rs))
-        how = "+".join(x for x, cond in (("name_variants", len(names) > 1),
-                                         ("portfolio_changed", len(ports) > 1)) if cond) or "single"
-        out.append((pid, last[1], last[2], last[3], last[4], last[5],
-                    min(r[7] for r in rs), max(r[8] for r in rs), last[6],
-                    " | ".join(names), " | ".join(ports), how))
-    con.executemany(f"INSERT INTO programs VALUES ({','.join('?' * 12)})", out)
-    # Some 2026-27 Budget workbooks don't yield outcome descriptions: take
-    # the latest one published for the same agency and outcome number.
+    for ms in members.values():
+        pid = pid_of_unit[ms[0]["uid"]]
+        ms.sort(key=lambda u: (max(u["eds"]), min(u["eds"])))
+        last = ms[-1]
+        last_ed = max(last["eds"])
+        onum = last["by_ed"][last_ed][0]
+        names = list(dict.fromkeys(u["key"][0] for u in reversed(ms)))
+        ports = list(dict.fromkeys(u["key"][1] for u in sorted(ms, key=lambda u: min(u["eds"]))))
+        out.append((pid, last["key"][0], last["key"][1], last["key"][2], onum, None,
+                    min(u["fy_lo"] for u in ms), max(u["fy_hi"] for u in ms), ed_name[last_ed], len(ms),
+                    " | ".join(names), " | ".join(ports),
+                    " + ".join(sorted(merged_types[pid])) or "single"))
+    con.executemany(f"INSERT INTO programs VALUES ({','.join('?' * 13)})", out)
+    # Outcome description: the latest one published for the program's
+    # current outcome (some 2026-27 Budget workbooks don't yield one).
     con.execute("""UPDATE programs SET outcome_description = (
                        SELECT e.outcome_description FROM program_expenses e JOIN editions d USING (edition)
                        WHERE e.program_id = programs.program_id AND e.outcome_number = programs.outcome_number
-                         AND e.outcome_description IS NOT NULL ORDER BY d.seq DESC LIMIT 1)
-                   WHERE outcome_description IS NULL""")
-    return Counter(r[11] for r in out)
-
-
-def build_program_relations(con):
-    con.executescript("""
-    DROP TABLE IF EXISTS program_relations;
-    CREATE TABLE program_relations (
-        program_id          TEXT NOT NULL,
-        related_program_id  TEXT NOT NULL,
-        relation            TEXT NOT NULL,  -- predecessor | successor
-        note                TEXT            -- why they're related (curated)
-    );
-    """)
-    pid_of = dict(((n, p), pid) for pid, n, p in con.execute(
-        "SELECT DISTINCT program_id, program_name, portfolio FROM program_expenses WHERE program_id IS NOT NULL"))
-    first = dict(con.execute("SELECT program_id, first_fiscal_year FROM programs"))
-    rows = []
-    for g in RELATED_PROGRAM_GROUPS:
-        ids = list(dict.fromkeys(pid_of[(m["program_name"], m["portfolio"])] for m in g["programs"]
-                                 if (m["program_name"], m["portfolio"]) in pid_of))
-        ids.sort(key=lambda i: first.get(i) or "")
-        for a in ids:
-            for b in ids:
-                if a != b:
-                    rows.append((a, b, "successor" if first[b] > first[a] else "predecessor", g["note"]))
-    con.executemany("INSERT INTO program_relations VALUES (?,?,?,?)", rows)
-    return len(rows)
+                         AND e.outcome_description IS NOT NULL ORDER BY d.seq DESC LIMIT 1)""")
+    return Counter(t for _, _, t, *_ in links), Counter(r[12] for r in out)
 
 
 # ---------------------------------------------------------------------------
@@ -268,17 +492,13 @@ def build_program_relations(con):
 
 
 def _combine_reports(per_unit):
-    """Several (portfolio, agency) units reporting the same program, year,
-    estimate type and edition. Within one portfolio they're complementary
-    (two agencies each run part of it) -- sum. Across portfolios it's a
-    handover, where the old portfolio restates the new one's figures --
-    take the larger. Returns (amount_thousands, contributing units)."""
-    by_port = defaultdict(lambda: [0, []])
-    for (port, agency), (amt, meta) in per_unit.items():
-        by_port[port][0] += amt
-        by_port[port][1].append(meta)
-    port, (amt, metas) = max(by_port.items(), key=lambda kv: abs(kv[1][0]))
-    return amt, metas
+    """Several units of one program reporting the same year, estimate type
+    and edition. Units are only merged when they don't run side by side,
+    so this is a handover: the old portfolio or department restating the
+    new one's figures. Take the larger, never the sum. Returns
+    (amount_thousands, metadata of the unit used)."""
+    unit, (amt, meta) = max(per_unit.items(), key=lambda kv: abs(kv[1][0]))
+    return amt, [meta]
 
 
 def build_program_figures(con, seq):
@@ -316,12 +536,12 @@ def build_program_figures(con, seq):
         PRIMARY KEY (program_id, fiscal_year)
     );
     """)
-    reports = defaultdict(dict)   # (pid, edition, fy, etype) -> {(port, agency): [amt, meta]}
+    reports = defaultdict(dict)   # (pid, edition, fy, etype) -> {unit (name, port, agency): [amt, meta]}
     for pid, ed, fy, et, amt, name, port, agency, onum, odesc, src in con.execute(
             "SELECT program_id, edition, fiscal_year, estimate_type, amount_thousands, program_name, portfolio, "
             "agency, outcome_number, outcome_description, source_file FROM program_expenses "
             "WHERE program_id IS NOT NULL"):
-        unit = reports[(pid, ed, fy, et)].setdefault((port, agency), [0, None])
+        unit = reports[(pid, ed, fy, et)].setdefault((name, port, agency), [0, None])
         unit[0] += amt
         unit[1] = (name, port, agency, onum, odesc, src) if unit[1] is None else \
             unit[1][:5] + (" | ".join(sorted(set(unit[1][5].split(" | ")) | {src})),)
@@ -616,15 +836,24 @@ GUIDE = {
         "agency": (SHOW, "Full agency name."),
         "agency_raw": (RAW, "Short name derived from the filename."),
     }),
-    "programs": ("One row per real program. Name variants and portfolio moves are combined under one "
-                 "program_id. Start program questions here.", {
+    "programs": ("One row per program: one or more published units joined by high-confidence links (name "
+                 "variants, moves between portfolios or departments, renames). Start program questions here; "
+                 "program_links has the evidence and the links that were not merged.", {
         "program_id": (KEY, "Use with program_expense_series / program_estimates / measure_programs."),
         "program_name": (SHOW, "Most recent name."),
         "name_variants": (SHOW, "Every name it was published under."),
         "combined_from": (SHOW, "Why several published programs were combined into this one."),
     }),
-    "program_relations": ("Curated predecessor/successor programs: a different program doing the same job "
-                          "after a machinery-of-government change. Linked, not combined.", {}),
+    "program_units": ("Each program stream exactly as published -- (program_name, portfolio, agency) -- with "
+                      "the editions that report it. A program is one or more units.", {}),
+    "program_links": ("How units relate, with the evidence. merged=1 links (name_variant, moved, renamed; high "
+                      "confidence) are combined into one program by default. merged=0 links are for judgement: "
+                      "concurrent_same_name (separate programs sharing a name -- sum them for a combined total), "
+                      "curated_successor (hand-checked: a new program doing the old one's job), "
+                      "candidate_successor (possible successor, scored on name, outcome, program number and "
+                      "amount continuity -- check before combining).", {
+        "evidence": (SHOW, "Why the link exists, in words; quote it when you combine or decline to."),
+    }),
     "program_expense_series": ("One figure per program per fiscal year: the most authoritative available "
                                "(PAES actual > Budget estimated actual > revised estimate > latest Budget "
                                "forecast). Use for spending over time and for totals by outcome, agency, "
@@ -738,8 +967,7 @@ def main():
     con = sqlite3.connect(DB_PATH)
     seq = build_editions(con)
     build_deflators(con)
-    combined = build_programs(con, seq)
-    n_rel = build_program_relations(con)
+    link_types, combined = build_programs(con, seq)
     n_est, n_series = build_program_figures(con, seq)
     n_links = build_measure_relations(con, seq)
     kinds, n_in_lineage = build_measure_summary(con, seq)
@@ -749,7 +977,7 @@ def main():
 
     print(f"editions               : {len(seq)}")
     print(f"programs               : {sum(combined.values()):,} ({dict(combined)})")
-    print(f"program_relations      : {n_rel}")
+    print(f"program_links          : {dict(link_types)}")
     print(f"program_estimates      : {n_est:,} rows")
     print(f"program_expense_series : {n_series:,} rows")
     unassigned = con.execute("SELECT count(*) FROM measure_programs WHERE program_name IS NOT NULL "

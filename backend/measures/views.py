@@ -281,7 +281,9 @@ def _build_measure_detail(measure_name, edition):
     program_data = []
     for p in programs:
         resolved = None
-        for candidate in agency_name_sets[(p.agency, p.portfolio)]:
+        # sorted: a set's order changes between processes (string hashing
+        # is randomised), which made the resolved program vary run to run.
+        for candidate in sorted(agency_name_sets[(p.agency, p.portfolio)]):
             resolved = program_lookup.get((candidate, p.program_number))
             if resolved:
                 break
@@ -1496,7 +1498,7 @@ def _build_program_reverse_index():
 
             for p in rows:
                 resolved_name = None
-                for candidate in agency_name_sets[(p["agency"], p["portfolio"])]:
+                for candidate in sorted(agency_name_sets[(p["agency"], p["portfolio"])]):  # see _build_measure_detail
                     resolved_name = program_lookup.get((candidate, p["program_number"]))
                     if resolved_name:
                         break

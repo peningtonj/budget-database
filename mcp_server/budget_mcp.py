@@ -44,7 +44,7 @@ from mcp.types import ToolAnnotations  # noqa: E402
 
 from deflators import CURRENT_FY, DEFLATOR_INDEX  # noqa: E402
 from measures import views  # noqa: E402
-from series import LATEST_BUDGET_EDITION  # noqa: E402
+from series import LATEST_BUDGET_EDITION, stitch_series  # noqa: E402
 
 RO = ToolAnnotations(readOnlyHint=True, openWorldHint=False)
 _rf = RequestFactory()
@@ -58,7 +58,7 @@ SQL_TIMEOUT_S = 5.0
 SQL_MAX_ROWS = 500
 # Only tables holding budget data are readable; django_*/auth_* are not.
 SQL_TABLES = {
-    "editions", "source_documents", "programs", "program_relations", "program_estimates",
+    "editions", "source_documents", "programs", "program_units", "program_links", "program_estimates",
     "program_expense_series", "program_expenses", "measure_summary", "measure_relations",
     "measure_impacts", "measure_programs", "measure_text", "measure_text_component",
     "measure_text_headline_financial", "measure_text_related", "deflators", "schema_guide",
@@ -247,8 +247,11 @@ mcp = MCPServer(
         "Tools:\n"
         "- Programs: find_programs -> get_program (historic actuals, then the most recent round's "
         "estimates, plus funding history from measures) and get_program_estimate_history (each "
-        "budget round's figures vs the actuals). A program_id already combines a program's name "
-        "variants and portfolio moves.\n"
+        "budget round's figures vs the actuals). A program_id already combines a program's renames, name "
+        "variants and moves between portfolios or departments where the evidence is strong; weaker "
+        "relationships (possible successors, same-named programs run side by side) are listed with their "
+        "evidence in get_program's related_programs. Judge those yourself and pass combine_with to fold "
+        "them in -- and tell the user when you do.\n"
         "- Totals: summarise_expenses by outcome, agency, portfolio or whole of government, "
         "for any fiscal years: best-available figures (actuals, else latest estimates), the most "
         "recent round's view (basis='latest'), or any one edition's.\n"
@@ -278,12 +281,100 @@ mcp = MCPServer(
 # Programs
 # --------------------------------------------------------------------------
 
+def _related(pid):
+    """Links from this program to programs it was NOT combined with."""
+    rows = _q("""SELECT l.link_type, l.confidence, l.evidence,
+                        CASE WHEN l.program_id = ? THEN l.other_program_id ELSE l.program_id END AS other
+                 FROM program_links l
+                 WHERE l.merged = 0 AND (l.program_id = ? OR l.other_program_id = ?)
+                   AND l.program_id != l.other_program_id""", [pid, pid, pid])
+    names = {r["program_id"]: r for r in _q(
+        f"SELECT program_id, program_name, portfolio, agency, first_fiscal_year, last_fiscal_year FROM programs "
+        f"WHERE program_id IN ({','.join('?' * len(rows))})", [r["other"] for r in rows])} if rows else {}
+    out, seen = [], set()
+    for r in sorted(rows, key=lambda r: {"high": 0, "medium": 1, "low": 2}[r["confidence"]]):
+        if (r["other"], r["link_type"]) in seen or r["other"] not in names:
+            continue
+        seen.add((r["other"], r["link_type"]))
+        o = names[r["other"]]
+        out.append({"program_id": r["other"], "program_name": o["program_name"], "agency": o["agency"],
+                    "fiscal_years": f"{o['first_fiscal_year']} to {o['last_fiscal_year']}",
+                    "relation": r["link_type"], "confidence": r["confidence"], "evidence": r["evidence"]})
+    return out
+
+
+def _combined_estimates(pids, how):
+    """Each edition's figures for one program, or several combined.
+
+    how='auto': programs that forecast side by side (both with non-zero
+    budget/forward figures in 2+ of the same editions -- e.g. agencies'
+    shares of one initiative) are summed; programs that follow one another
+    (a successor) take the larger figure where both report the same year,
+    since that's the old one restating the new one's. 'sum' / 'successor'
+    force one rule. Returns (rows, method)."""
+    rows = _q(f"""SELECT e.*, d.published, d.is_latest FROM program_estimates e JOIN editions d USING (edition)
+                  WHERE e.program_id IN ({','.join('?' * len(pids))}) ORDER BY e.edition_seq, e.fiscal_year""", pids)
+    if len(pids) == 1:
+        return rows, None
+    forecasts = defaultdict(set)
+    for r in rows:
+        if r["estimate_type"] in ("budget", "forward_estimate") and r["amount_m"]:
+            forecasts[r["program_id"]].add(r["edition_seq"])
+    side_by_side = {frozenset((a, b)) for i, a in enumerate(pids) for b in pids[i + 1:]
+                    if len(forecasts[a] & forecasts[b]) >= 2}
+    by_key = defaultdict(dict)
+    for r in rows:
+        by_key[(r["edition_seq"], r["fiscal_year"], r["estimate_type"])][r["program_id"]] = r
+    out, used = [], set()
+    for key, per in sorted(by_key.items()):
+        present = list(per)
+        if how == "sum":
+            groups = [present]
+        elif how == "successor":
+            groups = [[p_] for p_ in present]
+        else:   # clusters of side-by-side programs are summed; across clusters, the larger wins
+            groups = []
+            for p_ in present:
+                g = next((g for g in groups if any(frozenset((p_, q)) in side_by_side for q in g)), None)
+                g.append(p_) if g else groups.append([p_])
+        totals = [(sum(per[p_]["amount_m"] for p_ in g), g) for g in groups]
+        amt, g = max(totals, key=lambda t: abs(t[0]))
+        if len(g) > 1:
+            used.add("summed")
+        if len(groups) > 1:
+            used.add("larger of overlapping reports")
+        base = dict(per[g[0]])
+        base.update(amount_m=amt, agency=" | ".join(sorted({per[p_]["agency"] or "" for p_ in g})) or None,
+                    source_file=" | ".join(sorted({per[p_]["source_file"] for p_ in g})))
+        out.append(base)
+    method = {"how": how, "pairs_reported_side_by_side": len(side_by_side),
+              "applied": sorted(used) or ["no overlapping reports"],
+              "rule": "side-by-side programs summed; where a successor overlaps its predecessor, the larger "
+                      "figure is kept" if how == "auto" else how}
+    return out, method
+
+
+def _resolve_programs(program, combine_with):
+    p = _program(program)
+    pids = [p["program_id"]]
+    for other in combine_with or []:
+        o = _program(other)["program_id"]
+        if o not in pids:
+            pids.append(o)
+    return p, pids
+
+
 @mcp.tool(annotations=RO)
 def find_programs(query: str, portfolio: str | None = None, agency: str | None = None, limit: int = 25) -> list:
     """Find programs by (partial) name -- current or any past name. Returns
     program_id for get_program / get_program_estimate_history, with the
-    names, portfolios and years it covers and its latest-year figure. A
-    program that was renamed or moved portfolio is already one row."""
+    names, portfolios and years it covers and its latest-year figure.
+
+    A program's renames, name variants and moves between portfolios or
+    departments are already combined into one row when the evidence is
+    strong. related_programs counts links that were NOT combined
+    (same-named programs run side by side, successors) -- get_program shows
+    them with their evidence."""
     _check(portfolio, "program_expense_series", "portfolio", "portfolio")
     args = [f"%{query}%", f"%{query}%"]
     where = "(p.program_name LIKE ? OR p.name_variants LIKE ?)"
@@ -291,11 +382,14 @@ def find_programs(query: str, portfolio: str | None = None, agency: str | None =
         where += " AND (' | ' || p.portfolios || ' | ') LIKE ?"
         args.append(f"% | {portfolio} | %")
     if agency:
-        where += " AND EXISTS (SELECT 1 FROM program_expense_series s WHERE s.program_id = p.program_id " \
-                 "AND s.agency LIKE ?)"
+        where += " AND EXISTS (SELECT 1 FROM program_units u WHERE u.program_id = p.program_id " \
+                 "AND u.agency LIKE ?)"
         args.append(f"%{agency}%")
     rows = _q(f"""SELECT p.*, (SELECT amount_m FROM program_expense_series s
-                               WHERE s.program_id = p.program_id AND s.fiscal_year = ?) AS latest_m
+                               WHERE s.program_id = p.program_id AND s.fiscal_year = ?) AS latest_m,
+                         (SELECT group_concat(DISTINCT link_type) FROM program_links l WHERE l.merged = 0
+                            AND l.program_id != l.other_program_id
+                            AND (l.program_id = p.program_id OR l.other_program_id = p.program_id)) AS related
                   FROM programs p WHERE {where}
                   ORDER BY p.last_fiscal_year DESC, p.program_name LIMIT ?""",
               [LATEST_BUDGET_YEAR] + args + [max(1, min(limit, 100))])
@@ -310,6 +404,8 @@ def find_programs(query: str, portfolio: str | None = None, agency: str | None =
             e["combined_from"] = r["combined_from"]
             e["name_variants"] = r["name_variants"]
             e["portfolios"] = r["portfolios"]
+        if r["related"]:
+            e["related_programs"] = r["related"]
         out.append(e)
     return _check_size(out)
 
@@ -317,77 +413,94 @@ def find_programs(query: str, portfolio: str | None = None, agency: str | None =
 @mcp.tool(annotations=RO)
 def get_program(
     program: str,
+    combine_with: list[str] | None = None,
+    combine_how: str = "auto",
     real_terms: bool = False,
     include_measures: bool = True,
     measures_limit: int = 20,
 ) -> dict:
     """One program (program_id from find_programs, or its name):
 
-    - actuals: each past year's reported outcome, and the edition (and
-      workbook) that reported it.
+    - actuals: each past year's reported outcome, and the edition that
+      reported it.
     - latest_estimates: the most recent round's figures for the years
-      after the last actual -- the current year (revised estimate or
-      budget) and forward estimates.
+      after the last actual -- the current year and forward estimates.
     - years_without_actual_or_latest_estimate: years only an older round
-      covered (e.g. a program that has ended), with that round's figure.
+      covered (e.g. a program that has ended).
+    - combined: the published streams already joined into this program
+      (renames, name variants, moves) and the evidence for each join.
+    - related_programs: programs it was NOT combined with -- same-named
+      programs run side by side, hand-checked successors, possible
+      successors -- each with confidence and evidence. Judge them; to
+      combine, pass their program_ids as combine_with.
     - funding_history: policy measures that touched the program,
       chronological, grouped into lineages (a measure plus the extensions
-      and top-ups that cite it -- including earlier ones from before
-      agency-level data, found through the Budget Paper's own citations).
-    - related_programs: curated predecessors/successors.
-    - name_variants/portfolios: what was combined into this program."""
-    p = _program(program)
+      and top-ups that cite it).
+
+    combine_with: other program_ids to fold into this one for the answer.
+    combine_how: 'auto' (sum programs reported side by side, take the larger
+    figure where a successor overlaps its predecessor), 'sum', or
+    'successor'. Say to the user that you combined them, and why."""
+    if combine_how not in ("auto", "sum", "successor"):
+        raise ToolError("combine_how must be 'auto', 'sum' or 'successor'")
+    p, pids = _resolve_programs(program, combine_with)
     pid = p["program_id"]
-    series = _q("SELECT * FROM program_expense_series WHERE program_id = ? ORDER BY fiscal_year", [pid])
-    latest = _q("""SELECT e.*, d.is_latest, d.published FROM program_estimates e JOIN editions d USING (edition)
-                   WHERE e.program_id = ? AND e.edition_seq =
-                     (SELECT max(edition_seq) FROM program_estimates WHERE program_id = ?)
-                   ORDER BY fiscal_year""", [pid, pid])
+    est, method = _combined_estimates(pids, combine_how)
+    if not est:
+        raise ToolError(f"No figures for {program!r}.")
+    series = stitch_series([dict(r, amount_thousands=r["amount_m"] * 1000) for r in est])
+    meta = {(r["edition"], r["fiscal_year"], r["estimate_type"]): r for r in est}
+    last_seq = max(r["edition_seq"] for r in est)
+    latest = [r for r in est if r["edition_seq"] == last_seq]
+
     out = {
-        "program_id": pid, "program_name": p["program_name"], "portfolio": p["portfolio"],
-        "agency": p["agency"], "outcome": f"{p['outcome_number']}: {p['outcome_description']}",
-        "units": _units(real_terms),
+        "program_id": pid if len(pids) == 1 else pids, "program_name": p["program_name"],
+        "portfolio": p["portfolio"], "agency": p["agency"],
+        "outcome": f"{p['outcome_number']}: {p['outcome_description']}", "units": _units(real_terms),
     }
-    if p["combined_from"] != "single":
-        out["combined_from"] = {"why": p["combined_from"], "name_variants": p["name_variants"],
-                                "portfolios": p["portfolios"]}
-    actuals = [r for r in series if r["is_actual"]]
+    if method:
+        others = _q(f"SELECT program_id, program_name, agency FROM programs WHERE program_id IN "
+                    f"({','.join('?' * (len(pids) - 1))})", pids[1:])
+        out["combined_on_request"] = {"with": others, **method}
+    if p["n_units"] > 1:
+        why = _q("SELECT DISTINCT link_type, evidence FROM program_links WHERE merged = 1 AND program_id = ? "
+                 "AND other_program_id = ?", [pid, pid])
+        out["combined"] = {"why": p["combined_from"], "name_variants": p["name_variants"],
+                           "portfolios": p["portfolios"],
+                           "evidence": [f"{w['link_type']}: {w['evidence']}" for w in why[:8]]}
+    actuals = [r for r in series if r["estimate_type"] == "estimated_actual"]
     out["actuals"] = {
-        r["fiscal_year"]: {"amount_m": _m(_real(r["amount_m"], r["fiscal_year"], real_terms)),
+        r["fiscal_year"]: {"amount_m": _m(_real(r["amount_thousands"] / 1000, r["fiscal_year"], real_terms)),
                            "reported_in": r["edition"]}
         for r in actuals}
     last_actual = max((r["fiscal_year"] for r in actuals), default="")
     forward = [r for r in latest if r["fiscal_year"] > last_actual
                and r["estimate_type"] in ("revised_estimate", "budget", "forward_estimate")]
-    if latest:
-        out["latest_estimates"] = {
-            "edition": latest[0]["edition"],
-            "published": latest[0]["published"],
-            "is_most_recent_round": bool(latest[0]["is_latest"]),
-            "amount_m_by_fiscal_year": {
-                r["fiscal_year"]: _m(_real(r["amount_m"], r["fiscal_year"], real_terms)) for r in forward},
-        }
-        if not latest[0]["is_latest"]:
-            out["latest_estimates"]["note"] = ("this program isn't in the most recent round -- it may have "
-                                               "ended, or been renamed beyond what was combined")
+    out["latest_estimates"] = {
+        "edition": latest[0]["edition"], "published": latest[0]["published"],
+        "is_most_recent_round": bool(latest[0]["is_latest"]),
+        "amount_m_by_fiscal_year": {r["fiscal_year"]: _m(_real(r["amount_m"], r["fiscal_year"], real_terms))
+                                    for r in forward},
+    }
+    if not latest[0]["is_latest"]:
+        out["latest_estimates"]["note"] = ("not in the most recent round -- it may have ended, or continue under "
+                                           "another name (see related_programs)")
     covered = {r["fiscal_year"] for r in actuals} | {r["fiscal_year"] for r in forward}
-    gaps = {r["fiscal_year"]: {"amount_m": _m(_real(r["amount_m"], r["fiscal_year"], real_terms)),
+    gaps = {r["fiscal_year"]: {"amount_m": _m(_real(r["amount_thousands"] / 1000, r["fiscal_year"], real_terms)),
                                "basis": r["estimate_type"], "edition": r["edition"]}
             for r in series if r["fiscal_year"] not in covered}
     if gaps:
         out["years_without_actual_or_latest_estimate"] = gaps
-    rel = _q("""SELECT r.relation, r.note, p.program_id, p.program_name, p.portfolio,
-                       p.first_fiscal_year, p.last_fiscal_year
-                FROM program_relations r JOIN programs p ON p.program_id = r.related_program_id
-                WHERE r.program_id = ?""", [pid])
+    rel = [r for x in pids for r in _related(x) if r["program_id"] not in pids]
     if rel:
-        out["related_programs"] = rel
+        out["related_programs"] = rel[:12]
 
     if include_measures:
-        direct = _q("""SELECT s.*, group_concat(DISTINCT m.agency) AS via
-                       FROM measure_programs m JOIN measure_summary s
-                         ON s.measure_id = m.measure_id AND s.edition = m.edition
-                       WHERE m.program_id = ? GROUP BY s.measure_id, s.edition""", [pid])
+        direct = _q(f"""SELECT s.*, group_concat(DISTINCT m.agency) AS via
+                        FROM measure_programs m JOIN measure_summary s
+                          ON s.measure_id = m.measure_id AND s.edition = m.edition
+                        WHERE m.program_id IN ({','.join('?' * len(pids))})
+                        GROUP BY s.measure_id, s.edition""", pids)
         lineages = {d["lineage_id"] for d in direct if d["lineage_id"]}
         linked = _q(f"""SELECT * FROM measure_summary WHERE lineage_id IN ({','.join('?' * len(lineages))})""",
                     sorted(lineages)) if lineages else []
@@ -418,13 +531,17 @@ def get_program(
             + ". A list is one lineage (each cites the one before); touches_this_program=false means an "
               "earlier/later step of the lineage without agency-level program data. Totals are for the whole "
               "measure, all agencies.")
-    out["sources"] = _sources(r["source_file"] for r in series + latest)
+    used = {(r["edition"], r["fiscal_year"], r["estimate_type"]) for r in series} | \
+           {(r["edition"], r["fiscal_year"], r["estimate_type"]) for r in forward}
+    out["sources"] = _sources(meta[k]["source_file"] for k in used if k in meta)
     return _check_size(out, "set include_measures=false or a smaller measures_limit")
 
 
 @mcp.tool(annotations=RO)
 def get_program_estimate_history(
     program: str,
+    combine_with: list[str] | None = None,
+    combine_how: str = "auto",
     from_budget_year: str | None = None,
     fiscal_years: str | None = None,
     include_myefo: bool = True,
@@ -434,15 +551,17 @@ def get_program_estimate_history(
     (Budget and MYEFO), what it said for each fiscal year, next to the
     actual once reported. Use it for "how have the estimates changed" and
     "how accurate were the forecasts". from_budget_year (e.g. '2021-22')
-    and fiscal_years ('2023-24:2029-30') trim the table."""
-    p = _program(program)
-    pid = p["program_id"]
+    and fiscal_years ('2023-24:2029-30') trim the table. combine_with /
+    combine_how work as in get_program."""
+    if combine_how not in ("auto", "sum", "successor"):
+        raise ToolError("combine_how must be 'auto', 'sum' or 'successor'")
+    p, pids = _resolve_programs(program, combine_with)
+    est, method = _combined_estimates(pids, combine_how)
     fys = set(_fiscal_years(fiscal_years)) if fiscal_years else None
-    rows = _q("""SELECT e.edition, e.edition_seq, e.fiscal_year, e.estimate_type, e.amount_m, e.source_file
-                 FROM program_estimates e JOIN editions d ON d.edition = e.edition
-                 WHERE e.program_id = ? AND d.budget_year >= ? AND (? OR d.kind = 'Budget')
-                 ORDER BY e.edition_seq, e.fiscal_year""",
-              [pid, from_budget_year or "0000", int(include_myefo)])
+    kinds = {r["edition"]: r["kind"] for r in _q("SELECT edition, kind FROM editions")}
+    by = {r["edition"]: r["budget_year"] for r in _q("SELECT edition, budget_year FROM editions")}
+    rows = [r for r in est if by[r["edition"]] >= (from_budget_year or "0000")
+            and (include_myefo or kinds[r["edition"]] == "Budget")]
     if not rows:
         raise ToolError("No estimates in that range.")
     rounds = defaultdict(dict)
@@ -452,19 +571,23 @@ def get_program_estimate_history(
         label = {"estimated_actual": "actual", "revised_estimate": "revised"}.get(r["estimate_type"], "")
         v = _m(_real(r["amount_m"], r["fiscal_year"], real_terms))
         rounds[r["edition"]][r["fiscal_year"]] = f"{v} ({label})" if label else v
-    actuals = _q("SELECT fiscal_year, amount_m, edition FROM program_expense_series "
-                 "WHERE program_id = ? AND is_actual = 1 ORDER BY fiscal_year", [pid])
-    return _check_size({
-        "program_id": pid, "program_name": p["program_name"], "units": _units(real_terms),
+    series = stitch_series([dict(r, amount_thousands=r["amount_m"] * 1000) for r in est])
+    out = {
+        "program_id": p["program_id"] if len(pids) == 1 else pids, "program_name": p["program_name"],
+        "units": _units(real_terms),
         "estimates_by_round": dict(rounds),
-        "actuals": {a["fiscal_year"]: {"amount_m": _m(_real(a["amount_m"], a["fiscal_year"], real_terms)),
-                                       "edition": a["edition"]}
-                    for a in actuals if not fys or a["fiscal_year"] in fys},
+        "actuals": {a["fiscal_year"]: {"amount_m": _m(_real(a["amount_thousands"] / 1000, a["fiscal_year"],
+                                                            real_terms)), "edition": a["edition"]}
+                    for a in series if a["estimate_type"] == "estimated_actual"
+                    and (not fys or a["fiscal_year"] in fys)},
         "note": "each round lists the years it reported; '(actual)' = that round's reported outcome for a "
                 "finished year, '(revised)' = a mid-year revised estimate, plain numbers are budget/forward "
                 "estimates. Rounds appear in publication order.",
         "sources": _sources(r["source_file"] for r in rows),
-    }, "pass from_budget_year or fiscal_years, or include_myefo=false")
+    }
+    if method:
+        out["combined_on_request"] = method
+    return _check_size(out, "pass from_budget_year or fiscal_years, or include_myefo=false")
 
 
 @mcp.tool(annotations=RO)
@@ -823,7 +946,7 @@ def describe_schema() -> str:
             sorted(SQL_TABLES)).fetchall())
     order = ["programs", "program_expense_series", "program_estimates", "measure_summary", "measure_relations",
              "editions", "source_documents", "measure_impacts", "measure_programs", "measure_text",
-             "measure_text_headline_financial", "program_relations", "deflators", "program_expenses"]
+             "measure_text_headline_financial", "program_links", "program_units", "deflators", "program_expenses"]
     parts = []
     for t in order + sorted(set(ddl) - set(order)):
         if t not in ddl:

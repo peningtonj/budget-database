@@ -136,6 +136,15 @@ columns beside them: `portfolio` (one spelling per real portfolio),
 `amount_m` ($m). `derive_db.py` builds the tables most questions need --
 see the `schema_guide` table, which marks every column `show` or `raw`.
 
+Programs are built from `program_units` -- each stream exactly as
+published (name, portfolio, agency) -- joined by `program_links` that
+carry their evidence. Name variants, moves between portfolios or
+departments, and renames (same agency, outcome and program number,
+similar name) are merged into one `program_id` by default; same-named
+programs run side by side and possible successors are recorded but not
+merged, so a reader (or the MCP's `combine_with`) can combine them
+deliberately.
+
 `source_file` is a bare filename everywhere, joining to `source_documents`.
 Raw files are renamed once after downloading so every name is unique and
 says what it is (year, PBS/PAES, agency):

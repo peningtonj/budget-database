@@ -73,7 +73,10 @@ AGENCY_FULL_NAMES = {
     "AHL": "Aboriginal Hostels Limited",
     "AIATSIS": "Australian Institute of Aboriginal and Torres Strait Islander Studies",
     "AITSL": "Australian Institute for Teaching and School Leadership",
+    "AMSA": "Australian Maritime Safety Authority",
     "ANMM": "Australian National Maritime Museum",
+    "CASA": "Civil Aviation Safety Authority",
+    "NCA": "National Capital Authority",
     "ANNPSR": "Australian Naval Nuclear Power Safety Regulator",
     "ANSTO": "Australian Nuclear Science and Technology Organisation",
     "ASA": "Australian Submarine Agency",
@@ -149,10 +152,15 @@ _SHORT_PREFIX_RE = re.compile(
     r"agriculture|education, skills and employment|agriculture, water and the environment(?: portfolio)?)"
     r"\s+(?:\d+\s+)?)+", re.I)
 _SHORT_SUFFIX_RE = re.compile(r"\s+(?:data|final|for data\.gov\.au)$", re.I)
+# 2019-20 Infrastructure PAES filenames: "2019-20 4. 1920 PAES - CASA - all
+# Tables CLEARED.xlsx" -> "4. 1920 CASA all CLEARED".
+_SHORT_NOISE_RE = re.compile(r"^\d+\.\s*|\b(?:19|20)\d{2}\b|\ball\b|\bcleared\b", re.I)
 
 
 def _core_short(short):
-    s = _SHORT_SUFFIX_RE.sub("", (short or "").strip())
+    s = _SHORT_NOISE_RE.sub(" ", (short or "").strip())
+    s = re.sub(r"\s+", " ", s).strip()
+    s = _SHORT_SUFFIX_RE.sub("", s)
     core = _SHORT_PREFIX_RE.sub("", s).strip()
     return core or s
 
@@ -162,6 +170,7 @@ def _clean_formal(formal, portfolio_keys):
     if not formal:
         return None
     t = _tidy(formal)
+    t = re.sub(r"^table\s+\d+(\.\d+)*:?\s*", "", t, flags=re.I)
     t = re.sub(r"^the\s+", "", t, flags=re.I)
     t = re.sub(r"'s$", "", t).strip()
     if not t or _JUNK_FORMAL_RE.match(t) or _key(t) in portfolio_keys:
@@ -346,6 +355,7 @@ def normalise_agencies(con):
     for table in ("measure_impacts", "measure_programs"):
         for raw, src, n in con.execute(f"SELECT agency_raw, source_file, count(*) FROM {table} GROUP BY 1, 2"):
             d = docs.get(src)
+            raw = _core_short(raw)
             if d and _name_like(raw) and _AGENCY_WORD_RE.search(raw) and _key(raw) not in portfolio_keys:
                 pool[d[3]][_tidy(raw)] += n
     # An agency whose own file only gives an abbreviation (or a truncated
