@@ -16,6 +16,7 @@ import pickle
 import re
 import math
 import pandas as pd
+from collections import defaultdict
 
 
 # ---- low-level loading -------------------------------------------------------
@@ -553,12 +554,50 @@ def find_workbook_column_map(sheets):
     return {}
 
 
-def parse_outcome_sheet(rows, sheet_name=None, outcome_names=None, fallback_cmap=None):
+# ---- expense lines and appropriation types --------------------------------------
+#
+# Inside a program block, each row above the program's total row is an
+# expense line: "Ordinary annual services (Appropriation Bill (No. 1))",
+# "Medicare Guarantee Fund Special Account", "Australian Broadcasting
+# Corporation" under a "Payments to corporate entities" heading, and so on.
+# The appropriation type comes from the line's own label or, failing that,
+# the heading it sits under. It describes how the line is funded in that
+# year -- the same activity can change type between years (the ECEC Worker
+# Retention Payment moved from a special appropriation to a special account).
+
+APPROPRIATION_TYPES = [
+    ("payment_to_corporate_entities", re.compile(r"payments?\s+to\s+corporate|corporate\s+commonwealth\s+entit", re.I)),
+    ("special_account", re.compile(r"special\s+accounts?\b|\bspecial\s+account\s+act\b", re.I)),
+    ("special_appropriation", re.compile(r"special\s+appropriations?|\bact\s+(19|20)\d\d\b", re.I)),
+    ("ordinary_annual_services", re.compile(r"ordinary\s+annual\s+services|appropriation\s+(bill|act)|supply\s+(bill|act)"
+                                            r"|annual\s+appropriation|departmental\s+appropriation", re.I)),
+    ("expenses_not_requiring_appropriation", re.compile(r"not\s+requiring\s+appropriation|depreciation|amortisation", re.I)),
+    ("own_source_revenue", re.compile(r"\bs\s*74\b|external\s+revenue|retained\s+revenue|own.source", re.I)),
+]
+_SIDE_RE = re.compile(r"^(administered|departmental)\b", re.I)
+_LINE_TOTAL_RE = re.compile(r"^(total\b|sub-?total\b|administered\s+total|departmental\s+total)|\btotal\s*$", re.I)
+_FOOTNOTE_ROW_RE = re.compile(r"^\(([a-z]{1,2})\)\s*(.+)$", re.I)
+_FOOTNOTE_MARK_RE = re.compile(r"\(([a-z]{1,2})\)")
+
+
+def appropriation_type(text):
+    for name, pat in APPROPRIATION_TYPES:
+        if pat.search(text or ""):
+            return name
+    return None
+
+
+def parse_outcome_sheet(rows, sheet_name=None, outcome_names=None, fallback_cmap=None, lines_out=None):
     """Yield program records from one 'Budgeted expenses for Outcome N' sheet.
 
     Returns (outcome_number, outcome_description, records) or None if this is
     not an outcome-expense sheet. Each record:
         {program_number, program_name, fiscal_year, estimate_type, amount}
+
+    lines_out, if given, receives the expense lines inside each program
+    block (see APPROPRIATION_TYPES): {program_number, line_no, line_label,
+    appropriation_type, side, section_label, footnote, fiscal_year,
+    estimate_type, amount_thousands}.
     """
     # 1. Confirm it's an outcome-expense sheet and get the outcome number.
     header_idx, cmap = find_column_map(rows)
@@ -647,9 +686,18 @@ def parse_outcome_sheet(rows, sheet_name=None, outcome_names=None, fallback_cmap
     programs = {}   # number -> name (from headers)
     explicit_pnums = set()
     outcome_total_row = None
+    summary_departmental_row = None
     cur = None
     past_summary_marker = False
+    section, side = None, None
+    lines, footnotes = [], {}
     for r in rows:
+        label = next((norm(c) for c in r if c is not None and norm(c)), "")
+        fm = _FOOTNOTE_ROW_RE.match(label)
+        if fm and not any(to_amount(c) is not None for c in r[1:]):
+            footnotes.setdefault(fm.group(1).lower(), fm.group(2).strip())
+        if past_summary_marker and re.match(r"^departmental\s+total\b", label, re.I):
+            summary_departmental_row = r
         for c in r:
             nc = norm(c)
             if OUTCOME_SUMMARY_MARKER_RE.match(nc):
@@ -665,6 +713,7 @@ def parse_outcome_sheet(rows, sheet_name=None, outcome_names=None, fallback_cmap
             if hm:
                 cur = hm.group(1)
                 programs.setdefault(cur, clean_program_name(hm.group(2)))
+                section, side = None, None
                 break
             tm = PROGRAM_TOTAL_RE.match(nc)
             tm_nonum = None if tm else (PROGRAM_TOTAL_NO_NUM_RE.match(nc) if cur is not None else None)
@@ -690,6 +739,26 @@ def parse_outcome_sheet(rows, sheet_name=None, outcome_names=None, fallback_cmap
                         "amount_thousands": amt,
                     })
                 break
+        else:
+            # No marker, header or total in this row: inside a program block
+            # it's an expense line (has amounts) or a heading (has none).
+            if cur is None or not cmap or past_summary_marker or not label or cur in explicit_pnums:
+                continue
+            amounts = {(fy, et): to_amount(r[j]) for j, (fy, et) in cmap.items() if j < len(r)}
+            if not any(v is not None for v in amounts.values()):
+                if not _FOOTNOTE_ROW_RE.match(label):
+                    sm = _SIDE_RE.match(label)
+                    if sm:
+                        side = sm.group(1).lower()
+                    section = label[:120]
+            elif not _LINE_TOTAL_RE.search(label):
+                sm = _SIDE_RE.match(label)
+                lines.append({
+                    "program_number": cur, "line_no": len(lines) + 1, "line_label": label[:200],
+                    "appropriation_type": appropriation_type(label) or appropriation_type(section),
+                    "side": (sm.group(1).lower() if sm else side), "section_label": section,
+                    "amounts": amounts,
+                })
 
     # 5. Fallback: a single-program outcome with no explicit per-program
     # total row -- that one program's total equals the outcome total.
@@ -708,6 +777,46 @@ def parse_outcome_sheet(rows, sheet_name=None, outcome_names=None, fallback_cmap
                 "amount_thousands": amt,
             })
 
+    # 6. Departmental expenses reported only at outcome level. Some agencies
+    # allocate administered expenses to programs but give their own running
+    # costs only in the outcome's "totals by appropriation type" summary
+    # (DEWR, DAFF, DISR...). When the outcome total exceeds the programs by
+    # exactly that summary's departmental total, in every column, the
+    # difference is recorded as "Departmental (Outcome N)" -- the name the
+    # measure tables already use for an outcome's departmental funding.
+    if cmap and records and outcome_total_row is not None and summary_departmental_row is not None:
+        prog_sum = defaultdict(int)
+        for rec in records:
+            prog_sum[(rec["fiscal_year"], rec["estimate_type"])] += rec["amount_thousands"]
+        gaps = {}
+        for j, (fy, et) in cmap.items():
+            tot = to_amount(outcome_total_row[j]) if j < len(outcome_total_row) else None
+            dep = to_amount(summary_departmental_row[j]) if j < len(summary_departmental_row) else None
+            if tot is None or dep is None:
+                continue
+            gaps[(fy, et)] = (tot - prog_sum.get((fy, et), 0), dep)
+        if gaps and all(abs(g - d) <= 2 for g, d in gaps.values()) and any(abs(d) > 2 for _, d in gaps.values()):
+            pnum = f"{outcome_no}.0"
+            for (fy, et), (_, dep) in gaps.items():
+                records.append({"program_number": pnum, "program_name": f"Departmental (Outcome {outcome_no})",
+                                "fiscal_year": fy, "estimate_type": et, "amount_thousands": dep,
+                                "outcome_level_departmental": True})
+            lines.append({"program_number": pnum, "line_no": len(lines) + 1,
+                          "line_label": f"Departmental total (Outcome {outcome_no})",
+                          "appropriation_type": "departmental", "side": "departmental",
+                          "section_label": "Outcome totals by appropriation type",
+                          "amounts": {k: d for k, (_, d) in gaps.items()}})
+
+    if lines_out is not None:
+        for ln in lines:
+            notes = [footnotes[m.lower()] for m in _FOOTNOTE_MARK_RE.findall(ln["line_label"])
+                     if m.lower() in footnotes]
+            for (fy, et), amt in ln["amounts"].items():
+                if amt is None:
+                    continue
+                lines_out.append({k: v for k, v in ln.items() if k != "amounts"} | {
+                    "footnote": " | ".join(notes) or None, "fiscal_year": fy, "estimate_type": et,
+                    "amount_thousands": amt})
     return outcome_no, outcome_desc, records
 
 
@@ -804,18 +913,23 @@ def parse_cost_summary_sheet(rows):
     return records
 
 
-def parse_workbook(path):
-    """Return list of records for every outcome/program in a workbook."""
+def parse_workbook(path, lines_out=None):
+    """Return list of records for every outcome/program in a workbook.
+    lines_out, if given, receives every program's expense lines (see
+    parse_outcome_sheet), tagged with outcome_number and sheet_name."""
     sheets = load_sheets(path)
     outcome_names = extract_outcome_names(sheets)
     fallback_cmap = find_workbook_column_map(sheets)
     out = []
     for name, rows in sheets.items():
+        sheet_lines = [] if lines_out is not None else None
         parsed = parse_outcome_sheet(rows, sheet_name=name, outcome_names=outcome_names,
-                                      fallback_cmap=fallback_cmap)
+                                      fallback_cmap=fallback_cmap, lines_out=sheet_lines)
         if not parsed:
             continue
         outcome_no, outcome_desc, recs = parsed
+        if lines_out is not None:
+            lines_out += [ln | {"outcome_number": outcome_no, "sheet_name": name} for ln in sheet_lines]
         for rec in recs:
             rec = dict(rec)
             rec["outcome_number"] = outcome_no

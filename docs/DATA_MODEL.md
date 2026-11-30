@@ -75,12 +75,13 @@ warm, a full rebuild takes about 6 minutes.
 | Step | Reads | Writes |
 |---|---|---|
 | `warm_sheet_cache.py` | every workbook | `.cache/sheets/`: each workbook's cell values, opened once in parallel (`parse_pbs.load_sheets`) |
-| `build_db.py` | outcome tables | `program_expenses` |
+| `build_db.py` | outcome tables | `program_expenses`, `program_expense_lines` |
 | `build_measures_db.py` | Table 1.2 | `measure_impacts`, `measure_programs` |
 | `build_bp2_db.py` | Budget Paper PDFs | `measure_text`, `measure_text_component`, `measure_text_related`, `measure_text_headline_financial` |
 | `build_agency_aliases.py` | Table 1.1 titles | `agency_aliases` |
 | `dedupe_measure_impacts.py` | the above | removes restated `measure_impacts` rows (pass 1) |
 | `normalise_db.py` | the above | display columns, `source_documents`, measure → program names, dedupe pass 2 |
+| (`derive_db.py` runs `transfers.py`) | expense lines, Table 1.1 resource statements | `expense_transfers`, `service_receipts`, transfer columns on lines |
 | `derive_db.py` | the above | `editions`, `deflators`, `program_units`, `program_links`, `programs`, `program_estimates`, `program_expense_series`, `measure_relations`, `measure_summary`, `schema_guide` |
 | `build_measure_embeddings.py` | `measure_text` | `chroma_measures/` (topic search) |
 
@@ -112,7 +113,10 @@ documents the parsing coverage.
 | `program_units` (1,289) | (program name, portfolio, agency) | Each program stream exactly as published, with its first and last edition. |
 | `program_links` (1,040) | unit pair | How units relate: type, `merged`, confidence, evidence. See §5.7. |
 | `programs` (585) | program | One row per program: one or more units joined by merged links. Shows its latest name, portfolio, agency and outcome, every name variant and portfolio, and `combined_from`. |
-| `program_estimates` (32,190) | program × edition × fiscal year × estimate type | What each round said about each program, with units combined (§5.7). Use it for "the estimates at each round". |
+| `program_estimates` (32,190) | program × edition × fiscal year × estimate type | What each round said about each program, with units combined (§5.7). Use it for "the estimates at each round". `transfers_m` is the part that's a transfer (§5.14). |
+| `program_expense_lines` | program × sheet × line × fiscal year | Each program's expense lines as published, with appropriation type, footnote and transfer tag (§5.13–5.14). `is_primary` marks the breakdown to use. |
+| `expense_transfers` | line | Lines that are transfers between Commonwealth entities: type, receiver, method, confidence, `excluded`, evidence (§5.14). |
+| `service_receipts` | agency × edition × fiscal year | Purchases of services between entities, recorded on the seller (§5.14). |
 | `program_expense_series` (5,596) | program × fiscal year | One figure per year, the most authoritative available (§5.6). Use it for spending over time and for totals by outcome, agency, portfolio or whole of government. Each row carries the portfolio, agency and outcome in force that year. |
 
 `estimate_type` values:
@@ -380,6 +384,92 @@ training date. A program's "latest estimates" are the budget-year and
 forward figures from the latest edition that reports it. If that isn't
 the latest round, the program may have ended, or continue under another
 name (see its `candidate_successor` links).
+
+### 5.12 Outcome-level departmental expenses
+
+Some agencies (Employment, Agriculture, Industry, Health…) allocate administered expenses to programs but report their own running costs only in the outcome's "totals by appropriation type" summary. When an outcome's printed total exceeds its programs by exactly that summary's departmental total, in every year, the difference becomes a program "Departmental (Outcome N)" (program number `N.0`, the name the measure tables already use). That adds $0.8–4.5bn per Budget; for the 2026-27 Budget it's $4.5bn. Shortfalls that don't reconcile exactly are left alone.
+
+### 5.13 Expense lines and appropriation types (`parse_pbs.parse_outcome_sheet`)
+
+Every row above a program's total row is stored in `program_expense_lines`, with:
+
+- the **appropriation type**, from the line's label or the heading it sits under: ordinary annual services, special appropriation, special account, payment to corporate entities, expenses not requiring appropriation, own-source revenue, departmental;
+- the **side** (administered or departmental);
+- the **footnote** the label points to.
+
+The appropriation type describes how a line is funded *that year*. The same activity can change type: the ECEC Worker Retention Payment was paid under a special appropriation in 2024-25 (inside the *A New Tax System (Family Assistance)* line) and from the *Wage Justice for ECEC Workers (Special Account) Act 2024* account from 2025-26, as the Education PBS footnote says. So appropriation type is never used on its own to decide anything.
+
+Some agencies publish a program twice, in the outcome table and a more detailed "program components" table on another sheet. Each is a full breakdown of the same money. `is_primary` marks one per program: a sheet whose lines sum to the program total in every year (preferring more lines), else the sheet with most lines. Always filter on `is_primary = 1`.
+
+`reconciles` says whether a sheet's lines sum to the program's total. About 96% of programs reconcile in every edition.
+
+### 5.14 Transfers between Commonwealth entities (`transfers.py`)
+
+Summing program expenses across entities counts money twice when one entity pays another that reports the spending itself. The Budget's total expenses are consolidated and count it once. The source documents don't mark these lines consistently, so they're identified at ingest. Each tag records how it was identified, its confidence and its evidence in words.
+
+**Types**
+
+| `transfer_type` | Example | Where it's recorded |
+|---|---|---|
+| `special_account_transfer` | Treasury credits the Medicare Guarantee Fund ($59.5bn in 2026-27); Health pays MBS and PBS benefits from it | on the payer's line |
+| `payment_to_corporate_entity` | Health → NDIA ($42.3bn); Infrastructure → ABC, SBS, CASA…; Climate Change → ARENA, CEFC… | on the payer's line |
+| `purchase_of_services` | DVA, NDIA… buy services from Services Australia; agencies pay the DTA, ATO… for services | on the seller (`service_receipts`): the buyer's cost sits inside its departmental supplier expenses, not on a line of its own |
+
+**The receipts-side signal.** A receiving entity's resource statement (Table 1.1) shows money from other entities, but not from where or for which program:
+
+- non-appropriation receipts (special accounts);
+- "amounts from portfolio department" or "related entities";
+- "total funds from government" (corporate entities);
+- for services, "Receipts received from other entities for the provision of services", or "Total revenue received from related entities for the provision of services".
+
+**How a line is tagged** (`method`, strongest first):
+
+1. **`matched`** (Budget editions). A payer's expense line equals a receipt on another entity's resource statement, in both the budget year and the estimated-actual year:
+   - exactly; or
+   - within 0.1% when the receipt says it's from a related entity / the portfolio department (Health's NDIS line is $0.8m off the NDIA's receipt); or
+   - as the dominant component of a non-appropriation receipt that also holds a constant other amount. Health's receipts are the Medicare Guarantee Fund line plus exactly $650m from the Medical Research Future Fund in both years.
+
+   Amounts alone are not enough; at least one piece of evidence is needed too:
+   - the line names the receiver;
+   - it's a payment-to-corporate-entities line;
+   - both entities are in one portfolio and the receipt says it's from the portfolio department or related entities;
+   - for special-account and component matches, the line must name the receiver or be at least $1bn. Small special-account amounts coincided across unrelated agencies during testing.
+2. **`rule`.**
+   - **Recurring transfers** that some editions' layouts hide from matching (`TRANSFER_RULES`): Treasury's Medicare Guarantee Fund line, and the Social Services/Health NDIS program's funding of the NDIA.
+   - **Payment-to-corporate-entities lines that name an entity in the data.** A line that names no entity is resolved from the payer's own resource statement, which lists its payments per corporate entity. The rule finds the combination of listed entities that adds up to the line in the budget year, allowing $1k of rounding per entity, and when several fit takes the one that also matches the year before. Resource statements are on an appropriations basis and expense tables on an accrual basis, so a budget-year-only fit is accepted only when it's the only one, at medium confidence. If no combination fits, but every corporate entity the payer lists reports its own expenses, the line is still excluded (medium confidence, receiver "one or more of: …"), because wherever the money went it is counted there. Lines that merely subtotal named lines below them are skipped.
+3. **`propagated`.** The same line (agency, program, label) was matched in another edition. This covers PAES editions, whose resource statements aren't laid out for matching.
+
+**Exclusion policy.** `excluded = 1` only when the receiver is identified and reports its own expenses in the same edition. Otherwise the line stays in totals, tagged, with confidence `low`. In 2026-27 that's $0.4bn: Health's and PM&C's unnamed corporate payments, whose workbooks don't list their entities in a readable form.
+
+**Result (2026-27 Budget, 2026-27):**
+
+| | $m |
+|---|---|
+| program expenses | 952,401 |
+| transfers excluded | −106,326 |
+| purchases of services | −1,269 |
+| **net** | **844,806** |
+| Budget Paper No. 1 total expenses | 833,300 |
+
+The remaining 1.4% gap is accounting adjustments in program tables, and transfers not identified. Before tagging, the gap was 14%. Earlier Budgets: $45–96bn of transfers each.
+
+**How it reaches users.**
+
+- `program_estimates.transfers_m` and `program_expense_series.transfers_m` carry the excluded amount per program and year.
+- The MCP's `summarise_expenses` excludes transfers by default (`transfers='include'` for the plain sum) and reports gross totals, what was excluded, and the largest tagged lines with their confidence.
+- `get_program` shows a program's expense lines and transfer tags with their evidence.
+- `list_transfers` lists the tags.
+
+The instructions ask the model to pick the treatment for the question and say which it used:
+
+- **excluding transfers** answers "how much does government spend" and whole-of-government or portfolio totals;
+- **including them** answers "what does this agency administer", or reproduces an agency's own published totals.
+
+**Known gaps**
+
+- Matching only uses Budget editions; PAES rely on rules and propagation.
+- Purchases of services are only known per agency (not program) and only for the two years a resource statement covers.
+- Some large receipts with no identified payer are listed for review rather than tagged: Finance's non-appropriation receipts ($68bn), the National Blood Authority's ($2.4bn, partly from states), the NIAA's ($1bn). Corporate entities funded through a department that shows the payment only in its resource statement (CSIRO, NRFC, ANSTO…) aren't counted twice in our data, so there's nothing to tag.
 
 ## 6. Checking a change
 

@@ -70,6 +70,7 @@ AGENCY_FULL_NAMES = {
     "ACSQHC": "Australian Commission on Safety and Quality in Health Care",
     "AFP": "Australian Federal Police",
     "AG's": "Attorney-General's Department",
+    "AGD": "Attorney-General's Department",
     "AHL": "Aboriginal Hostels Limited",
     "AIATSIS": "Australian Institute of Aboriginal and Torres Strait Islander Studies",
     "AITSL": "Australian Institute for Teaching and School Leadership",
@@ -148,7 +149,7 @@ _JUNK_FORMAL_RE = re.compile(
 # "Communications 3 ABC", "PMC ONI", "FAT DFAT", "x DCCEEW", "ONI Data",
 # "Austrade FINAL", "IPA for data.gov.au", "Home Home Affairs".
 _SHORT_PREFIX_RE = re.compile(
-    r"^(?:\(?\d+\)?\s+|x\s+|(?:communications|infra|department of infra|home affairs|home|pmc|pm&c|dept of|fat|"
+    r"^(?:\(?\d+\)?\s+|x\s+|attorney[- ]general'?s\s*-?\s+(?!department\b)|(?:communications|infra|department of infra|home affairs|home|pmc|pm&c|dept of|fat|"
     r"agriculture|education, skills and employment|agriculture, water and the environment(?: portfolio)?)"
     r"\s+(?:\d+\s+)?)+", re.I)
 _SHORT_SUFFIX_RE = re.compile(r"\s+(?:data|final|for data\.gov\.au)$", re.I)
@@ -172,6 +173,8 @@ def _clean_formal(formal, portfolio_keys):
     t = _tidy(formal)
     t = re.sub(r"^table\s+\d+(\.\d+)*:?\s*", "", t, flags=re.I)
     t = re.sub(r"^the\s+", "", t, flags=re.I)
+    # 2021-22 Budget Attorney-General's files: "Attorney General's Comcare"
+    t = re.sub(r"^attorney[- ]general'?s\s*-?\s+(?!department\b)", "", t, flags=re.I)
     t = re.sub(r"'s$", "", t).strip()
     if not t or _JUNK_FORMAL_RE.match(t) or _key(t) in portfolio_keys:
         return None
@@ -610,7 +613,7 @@ def main():
     n_docs = build_source_documents(con)
     normalise_portfolios(con)
     counts, unresolved = normalise_agencies(con)
-    for table in ("program_expenses", "measure_impacts"):
+    for table in ("program_expenses", "measure_impacts", "program_expense_lines"):
         con.execute(f"UPDATE {table} SET amount_m = amount_thousands / 1000.0")
     n_dropped, dropped_abs = dedupe_impacts(con)
     resolved, n_progs = resolve_measure_programs(con)

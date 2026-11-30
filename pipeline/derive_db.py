@@ -44,6 +44,7 @@ from build_db import DB_PATH, budget_year
 from deflators import CURRENT_FY, DEFLATOR_INDEX
 from related_programs import RELATED_PROGRAM_GROUPS
 from series import LATEST_BUDGET_EDITION, stitch_series
+from transfers import build as build_transfers
 
 # ---------------------------------------------------------------------------
 # editions
@@ -511,6 +512,8 @@ def build_program_figures(con, seq):
         fiscal_year    TEXT NOT NULL,
         estimate_type  TEXT NOT NULL,     -- estimated_actual | revised_estimate | budget | forward_estimate
         amount_m       REAL NOT NULL,     -- $m as that edition reported it
+        transfers_m    REAL NOT NULL,     -- part of amount_m paid to another Commonwealth entity that reports
+                                          -- the spending itself (expense_transfers, excluded = 1)
         program_name   TEXT,              -- as that edition named it
         portfolio      TEXT,
         agency         TEXT,
@@ -524,6 +527,7 @@ def build_program_figures(con, seq):
         program_id     TEXT NOT NULL,
         fiscal_year    TEXT NOT NULL,
         amount_m       REAL NOT NULL,     -- $m, the figure to show for this year
+        transfers_m    REAL NOT NULL,     -- part of amount_m that is a transfer counted where it's spent
         estimate_type  TEXT NOT NULL,
         is_actual      INTEGER NOT NULL,  -- 1 = reported outcome (estimated_actual), 0 = forecast
         edition        TEXT NOT NULL,     -- edition the figure comes from
@@ -536,13 +540,19 @@ def build_program_figures(con, seq):
         PRIMARY KEY (program_id, fiscal_year)
     );
     """)
-    reports = defaultdict(dict)   # (pid, edition, fy, etype) -> {unit (name, port, agency): [amt, meta]}
-    for pid, ed, fy, et, amt, name, port, agency, onum, odesc, src in con.execute(
+    transfer_of = defaultdict(int)  # program_expenses row -> excluded transfers, $'000
+    for src, o, pn, fy, et, amt in con.execute(
+            "SELECT source_file, outcome_number, program_number, fiscal_year, estimate_type, sum(amount_thousands) "
+            "FROM program_expense_lines WHERE is_primary = 1 AND transfer_excluded = 1 GROUP BY 1, 2, 3, 4, 5"):
+        transfer_of[(src, o, pn, fy, et)] = amt
+    reports = defaultdict(dict)   # (pid, edition, fy, etype) -> {unit (name, port, agency): [amt, meta, transfers]}
+    for pid, ed, fy, et, amt, name, port, agency, onum, odesc, src, pn in con.execute(
             "SELECT program_id, edition, fiscal_year, estimate_type, amount_thousands, program_name, portfolio, "
-            "agency, outcome_number, outcome_description, source_file FROM program_expenses "
+            "agency, outcome_number, outcome_description, source_file, program_number FROM program_expenses "
             "WHERE program_id IS NOT NULL"):
-        unit = reports[(pid, ed, fy, et)].setdefault((name, port, agency), [0, None])
+        unit = reports[(pid, ed, fy, et)].setdefault((name, port, agency), [0, None, 0])
         unit[0] += amt
+        unit[2] += transfer_of.get((src, onum, pn, fy, et), 0)
         unit[1] = (name, port, agency, onum, odesc, src) if unit[1] is None else \
             unit[1][:5] + (" | ".join(sorted(set(unit[1][5].split(" | ")) | {src})),)
 
@@ -551,22 +561,24 @@ def build_program_figures(con, seq):
     for (pid, ed, fy, et), per_unit in reports.items():
         amt, metas = _combine_reports({k: (v[0], v[1]) for k, v in per_unit.items()})
         m = metas[0]
+        trans = next(v[2] for v in per_unit.values() if v[1] is m)
         agencies = " | ".join(sorted({x[2] for x in metas if x[2]})) or None
         files = " | ".join(sorted({f for x in metas for f in x[5].split(" | ")}))
-        est_rows.append((pid, ed, seq[ed], fy, et, amt / 1000, m[0], m[1], agencies, m[3], m[4], files))
+        est_rows.append((pid, ed, seq[ed], fy, et, amt / 1000, trans / 1000, m[0], m[1], agencies, m[3], m[4], files))
         by_pid[pid].append({"edition": ed, "fiscal_year": fy, "estimate_type": et, "amount_thousands": amt,
-                            "meta": (m[0], m[1], agencies, m[3], m[4], files)})
-    con.executemany(f"INSERT INTO program_estimates VALUES ({','.join('?' * 12)})", est_rows)
+                            "transfers": trans, "meta": (m[0], m[1], agencies, m[3], m[4], files)})
+    con.executemany(f"INSERT INTO program_estimates VALUES ({','.join('?' * 13)})", est_rows)
 
     series_rows = []
     for pid, rows in by_pid.items():
         rows.sort(key=lambda r: seq[r["edition"]])
-        meta = {(r["edition"], r["fiscal_year"], r["estimate_type"]): r["meta"] for r in rows}
+        meta = {(r["edition"], r["fiscal_year"], r["estimate_type"]): r for r in rows}
         for p in stitch_series(rows):
-            m = meta[(p["edition"], p["fiscal_year"], p["estimate_type"])]
-            series_rows.append((pid, p["fiscal_year"], p["amount_thousands"] / 1000, p["estimate_type"],
-                                int(p["estimate_type"] == "estimated_actual"), p["edition"], *m))
-    con.executemany(f"INSERT INTO program_expense_series VALUES ({','.join('?' * 12)})", series_rows)
+            r = meta[(p["edition"], p["fiscal_year"], p["estimate_type"])]
+            series_rows.append((pid, p["fiscal_year"], p["amount_thousands"] / 1000, r["transfers"] / 1000,
+                                p["estimate_type"], int(p["estimate_type"] == "estimated_actual"), p["edition"],
+                                *r["meta"]))
+    con.executemany(f"INSERT INTO program_expense_series VALUES ({','.join('?' * 13)})", series_rows)
     for t in ("program_estimates", "program_expense_series"):
         for col in ("fiscal_year", "portfolio", "agency"):
             con.execute(f"CREATE INDEX idx_{t}_{col} ON {t}({col})")
@@ -861,6 +873,8 @@ GUIDE = {
                                "outcome, which are as of that year).", {
         "amount_m": (SHOW, "$m."),
         "is_actual": (SHOW, "1 = a reported outcome; 0 = a forecast. Say which when you show it."),
+        "transfers_m": (SHOW, "$m of amount_m paid to another Commonwealth entity that reports the spending; "
+                              "amount_m - transfers_m is the program's own spending."),
         "edition": (SHOW, "Edition the figure comes from -- cite with source_file."),
     }),
     "program_estimates": ("What each edition said about each program and fiscal year -- 'the estimates at "
@@ -887,6 +901,34 @@ GUIDE = {
         "amount_thousands": (RAW, "$'000 as published in the workbook."),
         "source_file": (KEY, "Workbook (source_documents.source_file)."),
     }),
+    "program_expense_lines": ("Each program's expense lines as published: how it is funded (appropriation_type: "
+                              "ordinary annual services, special appropriation, special account, payment to "
+                              "corporate entities...), with footnotes. Appropriation type describes that year -- the "
+                              "same activity can move between types. is_primary marks the breakdown to use when a "
+                              "program is published on two sheets.", {
+        "appropriation_type": (SHOW, "How the line is funded that year."),
+        "footnote": (SHOW, "The table's footnote for the line -- often explains a change of funding."),
+        "transfer_type": (SHOW, "Set when the line is a transfer to another Commonwealth entity "
+                                "(expense_transfers has the evidence)."),
+        "transfer_excluded": (KEY, "1 = left out of totals (the receiver reports the spending)."),
+        "is_primary": (KEY, "Use is_primary = 1 rows only, or a program published twice is counted twice."),
+        "amount_m": (SHOW, "$m."),
+        "amount_thousands": (RAW, "$'000 as published."),
+    }),
+    "expense_transfers": ("Expense lines that are transfers between Commonwealth entities -- one entity pays "
+                          "another, which reports the spending itself -- so summing both would count the money "
+                          "twice. One row per line (all its years). Use the evidence to judge a tag; say which "
+                          "treatment you used.", {
+        "transfer_type": (SHOW, "special_account_transfer | payment_to_corporate_entity."),
+        "method": (SHOW, "matched (to the receiver's resource statement) | rule | propagated (same line matched in "
+                         "another edition)."),
+        "confidence": (SHOW, "high | medium | low."),
+        "excluded": (SHOW, "1 = left out of totals; 0 = tagged but kept (receiver unknown or not in the data)."),
+        "evidence": (SHOW, "Why, in words -- quote it when explaining a treatment."),
+    }),
+    "service_receipts": ("purchase_of_services: what an entity reports receiving from other Commonwealth entities "
+                         "for services it provides (its resource statement). Taken off the seller in agency, "
+                         "portfolio and whole-of-government totals; not attributable to programs.", {}),
     "measure_summary": ("One row per measure per edition: kind (extension, additional funding, saving...), "
                         "lineage, who spends, who saves, net effect, Budget Paper headline totals and where "
                         "the write-up is. Start here for questions about measures.", {
@@ -966,6 +1008,7 @@ def build_schema_guide(con):
 def main():
     con = sqlite3.connect(DB_PATH)
     seq = build_editions(con)
+    transfer_stats, n_service = build_transfers(con)
     build_deflators(con)
     link_types, combined = build_programs(con, seq)
     n_est, n_series = build_program_figures(con, seq)
@@ -976,6 +1019,8 @@ def main():
     con.execute("VACUUM")
 
     print(f"editions               : {len(seq)}")
+    print(f"expense_transfers      : {sum(transfer_stats.values()):,} lines tagged; service_receipts {n_service:,} rows")
+    print(f"  by (type, method, excluded): {transfer_stats}")
     print(f"programs               : {sum(combined.values()):,} ({dict(combined)})")
     print(f"program_links          : {dict(link_types)}")
     print(f"program_estimates      : {n_est:,} rows")

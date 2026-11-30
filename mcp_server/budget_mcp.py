@@ -62,7 +62,7 @@ SQL_TABLES = {
     "program_expense_series", "program_expenses", "measure_summary", "measure_relations",
     "measure_impacts", "measure_programs", "measure_text", "measure_text_component",
     "measure_text_headline_financial", "measure_text_related", "deflators", "schema_guide",
-    "agency_aliases",
+    "agency_aliases", "program_expense_lines", "expense_transfers", "service_receipts",
 }
 _FY_RE = re.compile(r"^\d{4}-\d{2}$")
 
@@ -252,6 +252,11 @@ mcp = MCPServer(
         "relationships (possible successors, same-named programs run side by side) are listed with their "
         "evidence in get_program's related_programs. Judge those yourself and pass combine_with to fold "
         "them in -- and tell the user when you do.\n"
+        "- Transfers between Commonwealth entities (Treasury -> Health via the Medicare Guarantee Fund, "
+        "Health -> NDIA, Infrastructure -> ABC...) are tagged at ingest with method, confidence and evidence. "
+        "summarise_expenses excludes them by default (transfers='include' for the plain sum) and reports what "
+        "it excluded; get_program and list_transfers show the tagged lines. Choose the treatment for the question "
+        "and say which you used.\n"
         "- Totals: summarise_expenses by outcome, agency, portfolio or whole of government, "
         "for any fiscal years: best-available figures (actuals, else latest estimates), the most "
         "recent round's view (basis='latest'), or any one edition's.\n"
@@ -339,12 +344,14 @@ def _combined_estimates(pids, how):
                 g.append(p_) if g else groups.append([p_])
         totals = [(sum(per[p_]["amount_m"] for p_ in g), g) for g in groups]
         amt, g = max(totals, key=lambda t: abs(t[0]))
+        trans = sum(per[p_]["transfers_m"] for p_ in g)
         if len(g) > 1:
             used.add("summed")
         if len(groups) > 1:
             used.add("larger of overlapping reports")
         base = dict(per[g[0]])
-        base.update(amount_m=amt, agency=" | ".join(sorted({per[p_]["agency"] or "" for p_ in g})) or None,
+        base.update(amount_m=amt, transfers_m=trans,
+                    agency=" | ".join(sorted({per[p_]["agency"] or "" for p_ in g})) or None,
                     source_file=" | ".join(sorted({per[p_]["source_file"] for p_ in g})))
         out.append(base)
     method = {"how": how, "pairs_reported_side_by_side": len(side_by_side),
@@ -495,6 +502,47 @@ def get_program(
     if rel:
         out["related_programs"] = rel[:12]
 
+    # Expense lines and transfers, as the latest edition reporting the program publishes them.
+    ed = latest[0]["edition"]
+    line_rows = _q(f"""SELECT l.*, t.method, t.confidence, t.evidence
+                       FROM program_expense_lines l
+                       JOIN (SELECT DISTINCT source_file, outcome_number, program_number FROM program_expenses
+                             WHERE edition = ? AND program_id IN ({','.join('?' * len(pids))})) pe
+                         ON pe.source_file = l.source_file AND pe.outcome_number = l.outcome_number
+                        AND pe.program_number = l.program_number
+                       LEFT JOIN expense_transfers t ON t.edition = l.edition AND t.source_file = l.source_file
+                        AND t.sheet_name = l.sheet_name AND t.outcome_number = l.outcome_number
+                        AND t.program_number = l.program_number AND t.line_no = l.line_no
+                       WHERE l.edition = ? AND l.is_primary = 1 ORDER BY l.line_no, l.fiscal_year""",
+                   [ed] + pids + [ed])
+    lines = {}
+    for r in line_rows:
+        k = (r["source_file"], r["sheet_name"], r["outcome_number"], r["program_number"], r["line_no"])
+        ln = lines.setdefault(k, {"line": r["line_label"], "appropriation_type": r["appropriation_type"],
+                                  "side": r["side"], "amount_m_by_fiscal_year": {}})
+        ln["amount_m_by_fiscal_year"][r["fiscal_year"]] = _m(_real(r["amount_m"], r["fiscal_year"], real_terms))
+        if r["footnote"]:
+            ln["footnote"] = r["footnote"]
+        if r["transfer_type"]:
+            ln["transfer"] = {"type": r["transfer_type"], "receiver": r["transfer_receiver"],
+                              "excluded_from_totals": bool(r["transfer_excluded"]), "method": r["method"],
+                              "confidence": r["confidence"], "evidence": r["evidence"]}
+    if lines:
+        out["expense_lines"] = {"edition": ed, "lines": list(lines.values())[:25],
+                                "note": "how the program is funded line by line, as published; appropriation_type "
+                                        "can change between years for the same activity (see footnotes)"}
+    trans = {r["fiscal_year"]: r["transfers_m"] for r in est if r["edition"] == ed and r["transfers_m"]}
+    if trans:
+        out["transfers"] = {
+            "edition": ed,
+            "transfers_m_by_fiscal_year": {fy: _m(_real(v, fy, real_terms)) for fy, v in sorted(trans.items())},
+            "lines": [ln["line"] + " -> " + str(ln["transfer"]["receiver"]) for ln in lines.values()
+                      if ln.get("transfer", {}).get("excluded_from_totals")],
+            "treatment": "this much of the program's figures is money passed to another Commonwealth entity that "
+                         "reports the spending itself; summarise_expenses leaves it out of totals by default. "
+                         + _TRANSFER_TREATMENT,
+        }
+
     if include_measures:
         direct = _q(f"""SELECT s.*, group_concat(DISTINCT m.agency) AS via
                         FROM measure_programs m JOIN measure_summary s
@@ -590,6 +638,20 @@ def get_program_estimate_history(
     return _check_size(out, "pass from_budget_year or fiscal_years, or include_myefo=false")
 
 
+_TRANSFER_TREATMENT = (
+    "Transfers between Commonwealth entities are counted where the money is spent, not where it's passed on: "
+    "special_account_transfer (e.g. Treasury's Medicare Guarantee Fund credit, spent by Health on MBS/PBS), "
+    "payment_to_corporate_entity (e.g. Health -> NDIA, Infrastructure -> ABC), purchase_of_services (one "
+    "entity buying services from another, taken off the seller). Excluding them is right for 'how much does "
+    "government spend' and for whole-of-government or portfolio totals; including them is right for 'what does "
+    "this agency administer' or when reproducing an agency's own published totals. Each tag has a confidence "
+    "and evidence (list_transfers) -- say which treatment you used.")
+
+
+def _latest_edition():
+    return _q("SELECT edition FROM editions WHERE is_latest = 1")[0]["edition"]
+
+
 @mcp.tool(annotations=RO)
 def summarise_expenses(
     group_by: str = "portfolio",
@@ -598,6 +660,7 @@ def summarise_expenses(
     agency: str | None = None,
     outcome_number: int | None = None,
     basis: str = "best",
+    transfers: str = "exclude",
     real_terms: bool = False,
     limit: int = 40,
 ) -> dict:
@@ -612,32 +675,44 @@ def summarise_expenses(
     (actual where reported, else the latest estimate). basis='latest' uses
     the most recent round's own figures; basis='<edition>' (e.g. '2025-26
     MYEFO') any one round's -- that round's picture of the budget and
-    forward years. Groups use the portfolio,
-    agency and outcome in force for each year."""
+    forward years. Groups use the portfolio, agency and outcome in force
+    for each year.
+
+    transfers='exclude' (default) leaves out money one Commonwealth entity
+    pays another that reports the spending itself, so totals are close to
+    the Budget's total expenses; 'include' gives the plain sum of what each
+    agency reports. The result says what was excluded, the largest items,
+    and how confident each tag is."""
     levels = {"whole_of_government": None, "portfolio": "portfolio", "agency": "agency",
               "outcome": "outcome_number", "program": "program_id"}
     if group_by not in levels:
         raise ToolError(f"group_by must be one of {', '.join(levels)}")
+    if transfers not in ("exclude", "include"):
+        raise ToolError("transfers must be 'exclude' or 'include'")
+    exclude = transfers == "exclude"
     fys = _fiscal_years(fiscal_years)
     if basis == "latest":
-        basis = _q("SELECT edition FROM editions WHERE is_latest = 1")[0]["edition"]
+        basis = _latest_edition()
     if basis == "best":
         table, where, args = "program_expense_series", [], []
     else:
         _check_edition(basis)
         table, where, args = "program_estimates", ["edition = ?"], [basis]
     _check(portfolio, table, "portfolio", "portfolio")
+    filt, fargs = [], []
+    if portfolio:
+        filt.append("portfolio = ?")
+        fargs.append(portfolio)
+    if agency:
+        filt.append("agency LIKE ?")
+        fargs.append(f"%{agency}%")
     where.append(f"fiscal_year IN ({','.join('?' * len(fys))})")
     args += fys
-    if portfolio:
-        where.append("portfolio = ?")
-        args.append(portfolio)
-    if agency:
-        where.append("agency LIKE ?")
-        args.append(f"%{agency}%")
     if outcome_number is not None:
         where.append("outcome_number = ?")
         args.append(outcome_number)
+    where += filt
+    args += fargs
     key = levels[group_by]
     sel = {"portfolio": "portfolio", "agency": "agency, portfolio",
            "outcome_number": "agency, outcome_number, max(outcome_description) AS outcome_description",
@@ -645,14 +720,33 @@ def summarise_expenses(
     grp = {"portfolio": "portfolio", "agency": "agency, portfolio", "outcome_number": "agency, outcome_number",
            "program_id": "program_id, agency"}.get(key, "g")
     actual_col = "sum(is_actual)" if basis == "best" else "sum(estimate_type = 'estimated_actual')"
-    rows = _q(f"""SELECT {sel}, fiscal_year, sum(amount_m) AS m, {actual_col} AS n_actual, count(*) AS n,
-                         group_concat(DISTINCT source_file) AS files
+    rows = _q(f"""SELECT {sel}, fiscal_year, sum(amount_m) AS m, sum(transfers_m) AS t, {actual_col} AS n_actual,
+                         count(*) AS n, group_concat(DISTINCT source_file) AS files
                   FROM {table} WHERE {' AND '.join(where)} GROUP BY {grp}, fiscal_year""", args)
     if not rows:
         raise ToolError("Nothing matches. Check the filters (portfolio names change over time -- try "
                         "group_by='portfolio' for that year) and the fiscal years.")
+
+    # purchase_of_services: taken off the selling agency, so only where groups are agencies or wider.
+    services = defaultdict(float)     # (agency, portfolio, fy) -> $m
+    if exclude and key in (None, "portfolio", "agency") and outcome_number is None:
+        sv_where, sv_args = [f"fiscal_year IN ({','.join('?' * len(fys))})"] + filt, fys + fargs
+        if basis != "best":
+            sv_where.append("edition = ?")
+            sv_args.append(basis)
+        for r in _q(f"""SELECT s.agency, s.portfolio, s.fiscal_year, s.amount_m, d.seq FROM service_receipts s
+                        JOIN editions d USING (edition) WHERE {' AND '.join(sv_where)}""", sv_args):
+            k = (r["agency"], r["portfolio"], r["fiscal_year"])
+            if basis != "best" or r["seq"] >= services.get(k + ("seq",), 0):   # best: latest edition's figure
+                services[k] = r["amount_m"]
+                services[k + ("seq",)] = r["seq"]
+        services = {k: v for k, v in services.items() if len(k) == 3}
+
     groups = defaultdict(dict)
     basis_by_fy = defaultdict(lambda: [0, 0])
+    gross = defaultdict(float)
+    excluded_t = defaultdict(float)
+    excluded_s = defaultdict(float)
     for r in rows:
         if key == "portfolio":
             label = r["portfolio"]
@@ -664,13 +758,26 @@ def summarise_expenses(
             label = f"{r['program_name']} [{r['program_id']}] ({r['agency']})"
         else:
             label = "Whole of government (program expenses)"
-        groups[label][r["fiscal_year"]] = _m(_real(r["m"], r["fiscal_year"], real_terms))
-        basis_by_fy[r["fiscal_year"]][0] += r["n_actual"]
-        basis_by_fy[r["fiscal_year"]][1] += r["n"]
+        fy = r["fiscal_year"]
+        sv = 0.0
+        if services:
+            sv = sum(v for (ag, port, y), v in services.items() if y == fy and (
+                key is None or (key == "portfolio" and port == r["portfolio"])
+                or (key == "agency" and ag == r["agency"] and port == r["portfolio"])))
+        value = r["m"] - (r["t"] + sv if exclude else 0)
+        groups[label][fy] = (groups[label].get(fy) or 0) + value
+        gross[fy] += r["m"]
+        excluded_t[fy] += r["t"] if exclude else 0
+        excluded_s[fy] += sv
+        basis_by_fy[fy][0] += r["n_actual"]
+        basis_by_fy[fy][1] += r["n"]
+    for g in groups.values():
+        for fy in g:
+            g[fy] = _m(_real(g[fy], fy, real_terms))
     order = sorted(groups, key=lambda g: -abs(groups[g].get(fys[-1]) or 0))
     limit = max(1, min(limit, 100))
     out = {
-        "group_by": group_by, "basis": basis, "units": _units(real_terms),
+        "group_by": group_by, "basis": basis, "units": _units(real_terms), "transfers": transfers,
         "totals_m": {fy: (_m(sum(g.get(fy) or 0 for g in groups.values()))
                           if any(fy in g for g in groups.values()) else None) for fy in fys},
         "groups": {g: groups[g] for g in order[:limit]},
@@ -679,13 +786,107 @@ def summarise_expenses(
     }
     if len(order) > limit:
         out["note"] = f"showing the largest {limit} of {len(order)} groups; totals include all"
+    # What the transfer treatment did, and the largest items, so the caller can judge it.
+    tag_edition = basis if basis != "best" else _latest_edition()
+    t_where, t_args = ["l.edition = ?", "l.fiscal_year = ?", "l.is_primary = 1", "l.transfer_type IS NOT NULL"], \
+        [tag_edition, fys[-1]]
+    if portfolio:
+        t_where.append("d.portfolio = ?")
+        t_args.append(portfolio)
+    if agency:
+        t_where.append("(d.agency LIKE ? OR l.transfer_receiver LIKE ?)")
+        t_args += [f"%{agency}%", f"%{agency}%"]
+    tagged = _q(f"""SELECT d.agency AS payer, l.line_label, l.transfer_type, l.transfer_receiver AS receiver,
+                           l.transfer_excluded AS excluded, t.confidence, max(l.amount_m) AS amount_m
+                    FROM program_expense_lines l JOIN source_documents d ON d.source_file = l.source_file
+                    LEFT JOIN expense_transfers t ON t.edition = l.edition AND t.source_file = l.source_file
+                      AND t.sheet_name = l.sheet_name AND t.outcome_number = l.outcome_number
+                      AND t.program_number = l.program_number AND t.line_no = l.line_no
+                    WHERE {' AND '.join(t_where)}
+                    GROUP BY l.source_file, l.sheet_name, l.outcome_number, l.program_number, l.line_no
+                    ORDER BY abs(max(l.amount_m)) DESC""", t_args)
+    out["transfer_treatment"] = {
+        "gross_totals_m": {fy: _m(_real(gross[fy], fy, real_terms)) for fy in fys if fy in gross},
+        "transfers_excluded_m": {fy: _m(_real(excluded_t[fy], fy, real_terms)) for fy in fys if fy in gross},
+        **({"purchase_of_services_excluded_m": {fy: _m(_real(excluded_s[fy], fy, real_terms)) for fy in fys
+                                               if fy in gross}} if services else {}),
+        f"largest_tagged_lines_{fys[-1]}_{tag_edition.replace(' ', '_')}": [
+            {"payer": t["payer"], "line": t["line_label"], "type": t["transfer_type"], "receiver": t["receiver"],
+             "amount_m": _m(t["amount_m"]), "confidence": t["confidence"],
+             "excluded": bool(t["excluded"])} for t in tagged[:6]],
+        "tagged_but_kept_m": _m(sum(t["amount_m"] for t in tagged if not t["excluded"])),
+        "how_to_read": _TRANSFER_TREATMENT + (
+            " purchase_of_services is only known per agency (not per program or outcome), and only for the two "
+            "years each resource statement covers." if key not in (None, "portfolio", "agency") or outcome_number
+            else ""),
+    }
     if group_by in ("whole_of_government", "portfolio"):
-        out["caution"] = ("summed program expenses include accounting adjustments (e.g. revaluations of "
-                          "liability provisions) and payments between Commonwealth entities, so they don't "
-                          "match the Budget's headline total expenses")
+        out["caution"] = ("program expenses also include accounting adjustments (e.g. revaluations of liability "
+                          "provisions), so even net of transfers they won't exactly equal the Budget's total "
+                          "expenses (2026-27 Budget: about 1.4% higher)")
     out["sources_count"] = len({f for r in rows for f in (r["files"] or "").split(",")})
     out["sources_note"] = "drill down (filters) or use get_program for workbook-level citations"
     return _check_size(out, "fewer fiscal years, a filter, or a smaller limit")
+
+
+@mcp.tool(annotations=RO)
+def list_transfers(
+    edition: str | None = None,
+    agency: str | None = None,
+    transfer_type: str | None = None,
+    min_amount_m: float = 0,
+    limit: int = 25,
+) -> dict:
+    """Expense lines tagged as transfers between Commonwealth entities, with
+    who pays, who receives, how the tag was made (matched to the receiver's
+    resource statement / rule / propagated from another edition), its
+    confidence, whether it's excluded from totals, and the evidence in
+    words. Also the purchase_of_services receipts taken off selling
+    agencies. Use it to check or explain a transfer treatment.
+    transfer_type: special_account_transfer | payment_to_corporate_entity |
+    purchase_of_services. agency matches payer or receiver (substring).
+    Amounts are the budget year of the edition (default: latest)."""
+    edition = edition or _latest_edition()
+    _check_edition(edition)
+    fy = _q("SELECT budget_year FROM editions WHERE edition = ?", [edition])[0]["budget_year"]
+    out = {"edition": edition, "fiscal_year": fy, "how_to_read": _TRANSFER_TREATMENT}
+    if transfer_type != "purchase_of_services":
+        where, args = ["l.edition = ?", "l.fiscal_year = ?", "l.is_primary = 1"], [edition, fy]
+        if transfer_type:
+            where.append("t.transfer_type = ?")
+            args.append(transfer_type)
+        if agency:
+            where.append("(t.payer_agency LIKE ? OR t.receiver_agency LIKE ?)")
+            args += [f"%{agency}%", f"%{agency}%"]
+        rows = _q(f"""SELECT t.*, pe.program_name, max(l.amount_m) AS amount_m
+                      FROM expense_transfers t JOIN program_expense_lines l
+                        ON t.edition = l.edition AND t.source_file = l.source_file AND t.sheet_name = l.sheet_name
+                       AND t.outcome_number = l.outcome_number AND t.program_number = l.program_number
+                       AND t.line_no = l.line_no
+                      LEFT JOIN (SELECT DISTINCT source_file, outcome_number, program_number, program_name
+                                 FROM program_expenses) pe
+                        ON pe.source_file = t.source_file AND pe.outcome_number = t.outcome_number
+                       AND pe.program_number = t.program_number
+                      WHERE {' AND '.join(where)}
+                      GROUP BY t.source_file, t.sheet_name, t.outcome_number, t.program_number, t.line_no
+                      HAVING abs(max(l.amount_m)) >= ? ORDER BY abs(max(l.amount_m)) DESC LIMIT ?""",
+                  args + [min_amount_m, max(1, min(limit, 100))])
+        out["transfer_lines"] = [{
+            "payer": r["payer_agency"], "program": r["program_name"], "line": r["line_label"],
+            "type": r["transfer_type"], "receiver": r["receiver_agency"], "amount_m": _m(r["amount_m"]),
+            "excluded_from_totals": bool(r["excluded"]), "method": r["method"], "confidence": r["confidence"],
+            "evidence": r["evidence"], "source_file": r["source_file"]} for r in rows]
+    if transfer_type in (None, "purchase_of_services"):
+        where, args = ["edition = ?", "fiscal_year = ?"], [edition, fy]
+        if agency:
+            where.append("agency LIKE ?")
+            args.append(f"%{agency}%")
+        out["purchase_of_services"] = [{
+            "seller": r["agency"], "amount_m": _m(r["amount_m"]), "evidence": r["evidence"],
+            "source_file": r["source_file"]} for r in _q(
+            f"SELECT * FROM service_receipts WHERE {' AND '.join(where)} ORDER BY amount_m DESC LIMIT ?",
+            args + [max(1, min(limit, 100))])]
+    return _check_size(out)
 
 
 # --------------------------------------------------------------------------
@@ -944,7 +1145,8 @@ def describe_schema() -> str:
         ddl = dict(c.execute(
             f"SELECT name, sql FROM sqlite_master WHERE type='table' AND name IN ({','.join('?' * len(SQL_TABLES))})",
             sorted(SQL_TABLES)).fetchall())
-    order = ["programs", "program_expense_series", "program_estimates", "measure_summary", "measure_relations",
+    order = ["programs", "program_expense_series", "program_estimates", "program_expense_lines", "expense_transfers",
+             "service_receipts", "measure_summary", "measure_relations",
              "editions", "source_documents", "measure_impacts", "measure_programs", "measure_text",
              "measure_text_headline_financial", "program_links", "program_units", "deflators", "program_expenses"]
     parts = []

@@ -126,3 +126,63 @@ def test_handover_is_sequential_not_concurrent() -> None:
 
 def test_side_by_side_programs_are_concurrent() -> None:
     assert _overlap_kind(_unit({3, 4, 5, 6}), _unit({4, 5, 6, 7}))[0] == "concurrent"
+
+
+# --- expense lines and transfers -------------------------------------------------
+
+from parse_pbs import appropriation_type, parse_outcome_sheet  # noqa: E402
+
+_HEADER = ["", "2025-26 Estimated actual $'000", "2026-27 Budget $'000", "2027-28 Forward estimate $'000",
+           "2028-29 Forward estimate $'000"]
+
+
+def _sheet(*rows):
+    return [["Table 2.1.1: Budgeted expenses for Outcome 1"], ["Outcome 1: Foster a productive labour market"],
+            _HEADER, *[list(r) for r in rows]]
+
+
+def test_appropriation_types() -> None:
+    assert appropriation_type("Ordinary annual services (Appropriation Bill (No. 1))") == "ordinary_annual_services"
+    assert appropriation_type("Medicare Guarantee Fund Special Account") == "special_account"
+    assert appropriation_type("Wage Justice for Early Childhood Education and Care Workers (Special Account) Act 2024") \
+        == "special_account"
+    assert appropriation_type("A New Tax System (Family Assistance)(Administration) Act 1999") == "special_appropriation"
+    assert appropriation_type("Payments to corporate entities") == "payment_to_corporate_entities"
+
+
+def test_lines_are_captured_and_sum_to_the_program_total() -> None:
+    rows = _sheet(
+        ["Program 1.1: Employment Services"],
+        ["Administered expenses"],
+        ["Ordinary annual services (Appropriation Bill (No. 1))", 900, 1000, 1100, 1200],
+        ["Special accounts"],
+        ["Some Fund Special Account (a)", 100, 200, 0, 0],
+        ["Total expenses for Program 1.1", 1000, 1200, 1100, 1200],
+        ["(a) Paid from a special appropriation in 2025-26."],
+    )
+    lines = []
+    _, _, recs = parse_outcome_sheet(rows, sheet_name="Table 2.1.1", lines_out=lines)
+    assert {r["amount_thousands"] for r in recs if r["fiscal_year"] == "2026-27"} == {1200}
+    by_label = {}
+    for ln in lines:
+        if ln["fiscal_year"] == "2026-27":
+            by_label[ln["line_label"]] = ln
+    assert by_label["Some Fund Special Account (a)"]["appropriation_type"] == "special_account"
+    assert by_label["Some Fund Special Account (a)"]["footnote"].startswith("Paid from a special appropriation")
+    assert sum(ln["amount_thousands"] for ln in by_label.values()) == 1200
+
+
+def test_outcome_level_departmental_expenses_become_a_program() -> None:
+    rows = _sheet(
+        ["Program 1.1: Employment Services"],
+        ["Administered total", 900, 1000, 1100, 1200],
+        ["Total expenses for Program 1.1", 900, 1000, 1100, 1200],
+        ["Outcome 1 Totals by appropriation type"],
+        ["Departmental total", 300, 310, 320, 330],
+        ["Total expenses for Outcome 1", 1200, 1310, 1420, 1530],
+    )
+    lines = []
+    _, _, recs = parse_outcome_sheet(rows, sheet_name="Table 2.1.1", lines_out=lines)
+    dept = {r["fiscal_year"]: r["amount_thousands"] for r in recs if r["program_number"] == "1.0"}
+    assert dept == {"2025-26": 300, "2026-27": 310, "2027-28": 320, "2028-29": 330}
+    assert {r["program_name"] for r in recs if r["program_number"] == "1.0"} == {"Departmental (Outcome 1)"}

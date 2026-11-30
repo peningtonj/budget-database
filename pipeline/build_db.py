@@ -335,8 +335,44 @@ _PROGRAM_EXPENSES_TABLE = """
 """
 
 
+# Each program's expense lines as published (parse_pbs.parse_outcome_sheet):
+# the rows above a program's total -- funding sources, special accounts,
+# payments to corporate entities. Join to program_expenses on (source_file,
+# outcome_number, program_number, fiscal_year, estimate_type). derive_db.py
+# tags the ones that are transfers to another Commonwealth entity.
+_PROGRAM_EXPENSE_LINES_TABLE = """
+    program_expense_lines (
+        id                  INTEGER PRIMARY KEY,
+        edition             TEXT NOT NULL,
+        source_file         TEXT NOT NULL,   -- bare workbook filename (source_documents)
+        sheet_name          TEXT,
+        outcome_number      INTEGER NOT NULL,
+        program_number      TEXT NOT NULL,   -- 'N.0' = departmental expenses reported only at outcome level
+        line_no             INTEGER NOT NULL,-- order within the outcome table
+        line_label          TEXT NOT NULL,   -- as printed
+        appropriation_type  TEXT,            -- how the line is funded that year (parse_pbs.APPROPRIATION_TYPES)
+        side                TEXT,            -- administered | departmental (from the table's headings)
+        section_label       TEXT,            -- heading the line sits under, as printed
+        footnote            TEXT,            -- the table's footnote(s) the label points to
+        fiscal_year         TEXT NOT NULL,
+        estimate_type       TEXT NOT NULL,
+        amount_thousands    INTEGER NOT NULL,-- $'000 as published
+        amount_m            REAL,            -- $m (normalise_db.py)
+        is_primary          INTEGER NOT NULL,-- 1 = the breakdown to use for this program (see below)
+        reconciles          INTEGER NOT NULL -- 1 = this sheet's lines sum to the program's total
+    )
+"""
+# Some agencies publish a program twice -- the outcome table and a more
+# detailed "program components" table -- so a program can have lines on
+# two sheets, each a complete breakdown of the same money. is_primary marks
+# one: a sheet whose lines sum to the program's total in every year,
+# preferring the one with more lines; failing that, the one with most lines.
+
+
 def create_schema(con):
-    con.executescript(f"DROP TABLE IF EXISTS program_expenses; CREATE TABLE {_PROGRAM_EXPENSES_TABLE};")
+    con.executescript(f"DROP TABLE IF EXISTS program_expenses; CREATE TABLE {_PROGRAM_EXPENSES_TABLE};"
+                      f"DROP TABLE IF EXISTS program_expense_lines; CREATE TABLE {_PROGRAM_EXPENSE_LINES_TABLE};")
+    con.execute("CREATE INDEX idx_pel_join ON program_expense_lines(source_file, outcome_number, program_number)")
     for col in ("estimate_type", "portfolio", "portfolio_raw", "agency", "agency_raw",
                 "program_name", "fiscal_year", "budget_year", "source_file"):
         con.execute(f"CREATE INDEX idx_pe_{col} ON program_expenses({col});")
@@ -346,7 +382,9 @@ def ensure_schema(con):
     """Same table/indexes as create_schema(), but CREATE ... IF NOT EXISTS
     rather than DROP + CREATE -- used by a scoped (--only) run, which must
     never wipe rows outside the files it's actually re-ingesting."""
-    con.executescript(f"CREATE TABLE IF NOT EXISTS {_PROGRAM_EXPENSES_TABLE};")
+    con.executescript(f"CREATE TABLE IF NOT EXISTS {_PROGRAM_EXPENSES_TABLE};"
+                      f"CREATE TABLE IF NOT EXISTS {_PROGRAM_EXPENSE_LINES_TABLE};")
+    con.execute("CREATE INDEX IF NOT EXISTS idx_pel_join ON program_expense_lines(source_file, outcome_number, program_number)")
     for col in ("estimate_type", "portfolio", "portfolio_raw", "agency", "agency_raw",
                 "program_name", "fiscal_year", "budget_year", "source_file"):
         con.execute(f"CREATE INDEX IF NOT EXISTS idx_pe_{col} ON program_expenses({col});")
@@ -561,7 +599,8 @@ def main(only=None):
         by = budget_year(edition)
         source_file = os.path.basename(path)
         try:
-            recs = parse_workbook(path)
+            lines = []
+            recs = parse_workbook(path, lines_out=lines)
         except Exception as e:
             errors.append((rel, repr(e)))
             traceback.print_exc()
@@ -576,6 +615,7 @@ def main(only=None):
             # --only doesn't duplicate rows the way it would in full-
             # rebuild mode (where the whole table was already dropped).
             con.execute("DELETE FROM program_expenses WHERE source_file = ?", (source_file,))
+            con.execute("DELETE FROM program_expense_lines WHERE source_file = ?", (source_file,))
         # Occasionally a source workbook mislabels a line (e.g. reuses a
         # program name inside a different program's block), producing two
         # conflicting amounts for the same key. Keep the first (top-to-
@@ -612,6 +652,34 @@ def main(only=None):
                  r["fiscal_year"], r["estimate_type"],
                  r["amount_thousands"], source_file, r.get("sheet_name")))
             inserted += 1
+        totals = defaultdict(int)
+        for r in recs:
+            if not r.get("supplementary"):
+                totals[(r["outcome_number"], r["program_number"], r["fiscal_year"], r["estimate_type"])] += r["amount_thousands"]
+        sheet_sums = defaultdict(lambda: defaultdict(int))
+        sheet_lines = defaultdict(set)
+        for ln in lines:
+            prog = (ln["outcome_number"], ln["program_number"])
+            sheet_sums[(prog, ln["sheet_name"])][(ln["fiscal_year"], ln["estimate_type"])] += ln["amount_thousands"]
+            sheet_lines[(prog, ln["sheet_name"])].add(ln["line_no"])
+        primary, reconciles = {}, {}
+        for (prog, sheet), sums in sheet_sums.items():
+            ok = all(abs(v - totals.get(prog + k, v + 99)) <= 2 for k, v in sums.items())
+            reconciles[(prog, sheet)] = ok
+            rank = (ok, len(sheet_lines[(prog, sheet)]))
+            if prog not in primary or rank > primary[prog][0]:
+                primary[prog] = (rank, sheet)
+        con.executemany(
+            """INSERT INTO program_expense_lines
+               (edition, source_file, sheet_name, outcome_number, program_number, line_no, line_label,
+                appropriation_type, side, section_label, footnote, fiscal_year, estimate_type, amount_thousands,
+                is_primary, reconciles)
+               VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+            [(edition, source_file, ln["sheet_name"], ln["outcome_number"], ln["program_number"], ln["line_no"],
+              ln["line_label"], ln["appropriation_type"], ln["side"], ln["section_label"], ln["footnote"],
+              ln["fiscal_year"], ln["estimate_type"], ln["amount_thousands"],
+              int(primary[(ln["outcome_number"], ln["program_number"])][1] == ln["sheet_name"]),
+              int(reconciles[((ln["outcome_number"], ln["program_number"]), ln["sheet_name"])])) for ln in lines])
     con.commit()
 
     renamed = normalize_program_name_casing(con)
