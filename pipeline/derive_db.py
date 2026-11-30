@@ -900,6 +900,12 @@ GUIDE = {
         "amount_m": (SHOW, "$m. Show this."),
         "amount_thousands": (RAW, "$'000 as published in the workbook."),
         "source_file": (KEY, "Workbook (source_documents.source_file)."),
+        "outcome_description": (SHOW, "The outcome statement. Most workbooks don't print it; then it is "
+                                      "taken from the same agency's outcome in the nearest edition that "
+                                      "does (see outcome_description_source)."),
+        "outcome_description_source": (SHOW, "published (in this workbook) or other_edition (from "
+                                             "outcome_description_edition -- the wording may differ slightly "
+                                             "from this edition's)."),
     }),
     "program_expense_lines": ("Each program's expense lines as published: how it is funded (appropriation_type: "
                               "ordinary annual services, special appropriation, special account, payment to "

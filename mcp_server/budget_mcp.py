@@ -648,7 +648,10 @@ _TRANSFER_TREATMENT = (
     "entity buying services from another, taken off the seller). Excluding them is right for 'how much does "
     "government spend' and for whole-of-government or portfolio totals; including them is right for 'what does "
     "this agency administer' or when reproducing an agency's own published totals. Each tag has a confidence "
-    "and evidence (list_transfers) -- say which treatment you used.")
+    "and evidence (list_transfers) -- say which treatment you used. tagged_but_kept_m is tagged lines left in "
+    "totals because the receiver couldn't be identified; payments to corporate entities among them (Industry's "
+    "summary-level payments to CSIRO, ANSTO, NRFC...; Health's program 1.1 payments) are likely double counted "
+    "against the receivers' own expenses -- mention it when it matters to the answer.")
 
 
 def _latest_edition():

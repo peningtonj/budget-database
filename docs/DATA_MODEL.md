@@ -403,15 +403,30 @@ From the last summary block before the outcome total, the parser takes three com
 | corporate payments | summary payments to corporate entities, less those already inside programs | "Payments to corporate entities (Outcome N)", `N.CE`; tagged as transfers (§5.14) |
 | other administered | the summary's "Administered total", less administered program amounts and the corporate component | "Administered, not allocated to programs (Outcome N)", `N.A` |
 
-They're added, at the summary's own amounts, only when together they explain the gap between the printed outcome total and the programs:
+A component is never negative. A negative one is a balancing artefact, so it's dropped:
+
+- a summary that belongs to another table (DAFF's October 2022-23 PBS keeps the former department's zeroed tables under the same outcome numbers; DESE's 2021-22 PAES carries ARC's);
+- one that cancels another component (Industry's 2025-26 PAES programs already hold their departmental costs).
+
+The parser then takes the **smallest set** of the remaining components that explains the gap between the printed outcome total and the programs, and adds them at the summary's own amounts:
 
 - in every year whose printed total is plausible (the DHDA 2026-27 PBS prints 2027-28 Outcome 3 as $464bn, a duplicated digit);
-- within the larger of the rounding allowance and 0.05% of the outcome total (DVA's 2029-30 Outcome 1 total is $1.8m off its own lines).
+- within the larger of the rounding allowance and 0.25% of the outcome total (DVA's 2029-30 Outcome 1 total is $1.8m off its own lines; Health's 2024-25 PAES programs exceed its administered summary by $11–13m a year);
+- except that, with four or more years, one year may be off by up to 1% (DVA's 2025-26 PAES: $31m in 2025-26 only);
+- allowing for **one program line the summary leaves out**, when that line's amount explains the residual in every year (Health's 2024-25 PAES: "Aged Care Act 2024" is in program 3.2's total but not Outcome 3's). The line must be administered and not equal to a component, so a component can't be confirmed by a line standing in for itself. The check then reports the outcome as `documents_differ` (§5.16).
 
-Two other layouts are handled in the same step:
+**Other layouts handled in the parser**
 
-- **Programs whose blocks end in "Administered total" / "Departmental total"** rather than a program total (NDIS Quality and Safeguards Commission) take the sum of their lines, when that makes the outcome add up.
-- **An outcome table with no program headings at all** (Department of the Senate) becomes one program, "Budgeted expenses for Outcome N", as earlier editions named it.
+| Layout | Example | Handling |
+|---|---|---|
+| One outcome's table across several sheets | DVA: programs on two sheets, summary and total on a third | Programs from earlier sheets count towards the gap; a title-less summary sheet is recognised by its "Total expenses for Outcome N" |
+| Several outcomes' tables on one sheet | FCA 2018-19: Tables 2.1, 2.4, 2.6, 2.8 | The sheet is split at each title naming a new outcome |
+| Programs ending in "Administered total" / "Departmental total" rather than a program total | NDIS Quality and Safeguards Commission | Each takes the sum of its lines, when that makes the outcome add up |
+| No program headings at all | Department of the Senate | One program, "Budgeted expenses for Outcome N", as earlier editions named it |
+| A total label wrapped over two rows ("Total expenses for" / "Program 2.1") | Immigration 2017-18 | Joined into one total row |
+| The same program number twice in a table | CSIRO 2021-22: old Program 1 for the estimated actual, new Program 1 for later years | The blocks' figures are added; the later name is kept |
+| A title naming the wrong outcome | AGD 2020-21 PAES: Table 2.2.1 titled "Outcome 1" over programs 2.1–2.3 | The program numbers and table number outvote the title |
+| PAES column years mislabelled | DVA 2021-22 PAES: four columns headed "2021-22" | Years are recomputed from position, anchored on the revised-estimate column (the Budget column is used where there is one) |
 
 ### 5.13 Expense lines and appropriation types (`parse_pbs.parse_outcome_sheet`)
 
@@ -493,7 +508,11 @@ The instructions ask the model to pick the treatment for the question and say wh
 
 - Matching only uses Budget editions; PAES rely on rules and propagation.
 - Purchases of services are only known per agency (not program) and only for the two years a resource statement covers.
-- Some large receipts with no identified payer are listed for review rather than tagged: Finance's non-appropriation receipts ($68bn), the National Blood Authority's ($2.4bn, partly from states), the NIAA's ($1bn). Corporate entities funded through a department that shows the payment only in its resource statement (CSIRO, NRFC, ANSTO…) aren't counted twice in our data, so there's nothing to tag.
+- Some large receipts with no identified payer are listed for review rather than tagged: Finance's non-appropriation receipts ($68bn), the National Blood Authority's ($2.4bn, partly from states), the NIAA's ($1bn).
+- **Payments to corporate entities with no identified receiver are counted twice in totals.** They're tagged as transfers, but stay in totals because the receiver can't be shown to report the same money:
+  - Industry's "Payments to corporate entities (Outcome 1 summary)", added by §5.12 from the outcome summary: $1,542.5m in 2026-27, to CSIRO, ANSTO, the National Reconstruction Fund Corporation and others. Those entities report their own expenses, so the amount is double counted in whole-of-government and portfolio totals.
+  - Health's "Payments to corporate entities" in program 1.1: $410.8m in 2026-27.
+  - The likely fix is to read each department's list of corporate payments from its resource statement (Table 1.1), where the receivers are named, and match them like other transfers. Until then, `summarise_expenses` lists them among the tagged lines left in totals.
 
 ### 5.15 The Contingency Reserve (`build_bp1_db.py`)
 
@@ -521,12 +540,39 @@ Portfolios have no published expense total: Table 1 "Portfolio Resources" is res
 |---|---|
 | `match` | within rounding |
 | `parse_short` / `parse_over` | our programs fall short of / exceed the document's own figure: something to fix |
-| `documents_differ` | our programs equal the printed outcome totals, but those don't add up to the entity's reported total: the PBS's own tables disagree |
-| `source_error` | a printed total that can't be right, with no patch yet |
+| `documents_differ` | the PBS's own tables disagree: our programs equal the printed outcome totals but those don't add up to the entity's reported total; or a printed outcome total leaves out an expense line its programs include (named in the note); or a hand-checked case in `KNOWN_OUTCOME_DIFFERENCES` |
+| `source_error` | a printed total that can't be right, with no patch yet (including a printed zero against material programs, e.g. DSS's 2021-22 estimated-actual totals) |
+| `source_incomplete` | the published workbook doesn't hold all the entity's programs (`SOURCE_INCOMPLETE`: Treasury's 2018-19 PAES lacks programs 1.5–1.10, ~$105bn) |
 | `corrected` | a printed total corrected by a patch (`OUTCOME_TOTAL_CORRECTIONS` in `pipeline/patches/`), which our programs match |
 | `no_outcome_totals` / `no_reported_total` | nothing to compare against |
 
+**How the checks are made**
+
+- A printed outcome total is read from the outcome's own sheets, then from sheets with no programs (a summary-only continuation). It's never read from another outcome's sheet: Federal Court 2023-24's Table 2.4.1 ends in "Total expenses for Outcome 1", and AWE's 2020-21 PAES has a mislabelled subtotal.
+- An entity's status follows from its outcomes:
+  - any outcome with a parse failure → `parse_short` / `parse_over`;
+  - every outcome verified → `documents_differ`;
+  - otherwise → `no_outcome_totals`, naming the outcomes with no printed total.
+
 `EXPLAINED` records known reasons. Defence's program cost summaries net write-down reversals off departmental expenses (a gain in its income statement, $1.03bn in 2026-27). Its administered programs are net of administered revenue (military superannuation contributions, $1.13bn). Its reported total is gross.
+
+**Results, all editions**
+
+| | Before the parser fixes | Now |
+|---|---|---|
+| Outcome-years where our programs differ from the printed total (`parse_short` / `parse_over`) | 279 | 70 |
+| Entity-years (budget year) where our programs differ from the reported total because of our parse | 31 | 4 |
+
+Of the 11,456 outcome-years checked, 11,298 match and 1 is `corrected`. 48 are `documents_differ` and 19 are `source_error`.
+
+The remaining 70 are mostly a few $m in one or two years, which look like the documents' own inconsistencies but haven't been checked by hand. The largest:
+
+- DAFF October 2022-23 O1: one year, $413m;
+- DVA 2019-20 PAES O1: one year, $337m;
+- Infrastructure October 2022-23 O3;
+- AGD 2021-22 PAES O2: one year;
+- NIAA 2021-22 PAES O1: programs exceed the summary by $66–179m;
+- AFSA 2019-20: $41m a year.
 
 **2026-27 Budget results**
 

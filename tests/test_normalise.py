@@ -272,3 +272,47 @@ def test_programs_without_total_rows_and_outcomes_without_programs() -> None:
         ["Total expenses for Outcome 1", 290, 288, 291, 295],
     ))
     assert recs[("1.1", "2026-27")] == 288
+
+
+def test_outcome_description_from_nearest_edition_sharing_a_program() -> None:
+    import sqlite3
+    from normalise_db import fill_outcome_descriptions
+    con = sqlite3.connect(":memory:")
+    con.execute("CREATE TABLE program_expenses (edition, budget_year, agency, outcome_number, program_name, "
+                "outcome_description, outcome_description_source, outcome_description_edition)")
+    con.executemany("INSERT INTO program_expenses VALUES (?,?,?,?,?,?,NULL,NULL)", [
+        ("2024-25 Budget", "2024-25", "ABS", 1, "Australian Bureau of Statistics", "Old wording"),
+        ("2025-26 Budget", "2025-26", "ABS", 1, "Australian Bureau of Statistics", "Informed decisions"),
+        ("2026-27 Budget", "2026-27", "ABS", 1, "Australian Bureau of Statistics", None),
+        # Same outcome number, no program in common: a different outcome, left blank.
+        ("2026-27 Budget", "2026-27", "ABS", 2, "Census", None),
+        ("2025-26 Budget", "2025-26", "ABS", 2, "Something else", "Unrelated"),
+    ])
+    assert fill_outcome_descriptions(con) == (1, 2)
+    assert con.execute("SELECT outcome_description, outcome_description_source, outcome_description_edition "
+                       "FROM program_expenses WHERE edition='2026-27 Budget' AND outcome_number=1").fetchone() \
+        == ("Informed decisions", "other_edition", "2025-26 Budget")
+    assert con.execute("SELECT outcome_description FROM program_expenses WHERE edition='2026-27 Budget' "
+                       "AND outcome_number=2").fetchone() == (None,)
+
+
+def test_split_total_label_and_repeated_program_number() -> None:
+    recs, _ = _recs(_sheet(
+        ["Program 1.1: Old structure"],
+        ["Ordinary annual services", 500, 0, 0, 0],
+        ["Total expenses for"],
+        ["Program 1.1", 500, 0, 0, 0],
+        ["Program 1.1: New structure"],
+        ["Ordinary annual services", 0, 600, 610, 620],
+        ["Total expenses for Program 1.1", 0, 600, 610, 620],
+        ["Total expenses for Outcome 1", 500, 600, 610, 620],
+    ))
+    assert recs[("1.1", "2025-26")] == 500 and recs[("1.1", "2026-27")] == 600
+
+
+def test_several_outcomes_on_one_sheet() -> None:
+    from parse_pbs import _split_outcome_tables
+    rows = [["Table 2.1: Budgeted expenses for Outcome 1"], ["x"],
+            ["Table 2.4: Budgeted expenses for Outcome 2"], ["y"],
+            ["Table 2.4: Budgeted expenses for Outcome 2 (continued)"], ["z"]]
+    assert [len(part) for part in _split_outcome_tables(rows)] == [2, 4]

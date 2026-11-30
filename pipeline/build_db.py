@@ -323,6 +323,8 @@ _PROGRAM_EXPENSES_TABLE = """
         agency_raw          TEXT NOT NULL,   -- short name derived from the workbook filename
         outcome_number      INTEGER NOT NULL,
         outcome_description TEXT,
+        outcome_description_source TEXT,     -- published | other_edition (normalise_db.py)
+        outcome_description_edition TEXT,    -- the edition an other_edition description came from
         program_number      TEXT NOT NULL,   -- e.g. '1.1'
         program_name        TEXT,
         fiscal_year         TEXT NOT NULL,   -- the FY the amount refers to

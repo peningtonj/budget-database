@@ -11,6 +11,7 @@ The parser keys off *table content* rather than sheet names, because sheet
 names, row labels, and column offsets all drift between budget years.
 """
 import hashlib
+import itertools
 import os
 import pickle
 import re
@@ -390,16 +391,28 @@ def normalize_fiscal_years(cmap):
     one). Applying the usual position-from-budget-column offset to it
     would misdate it to the *next* column's year instead.
     """
+    def fy_str(y):
+        return f"{y}-{(y + 1) % 100:02d}"
+
+    if not any(etype == "budget" for fy, etype in cmap.values()):
+        # PAES layout -- actual, revised estimate, forward estimates -- has no
+        # budget column; the one revised-estimate column (the current year)
+        # anchors instead. Only when the header years are inconsistent (DVA's
+        # 2021-22 PAES labels four columns "2021-22"); a consistent header is
+        # left alone.
+        cols = sorted((j, fy, etype) for j, (fy, etype) in cmap.items())
+        revised = [rank for rank, (j, fy, etype) in enumerate(cols) if etype == "revised_estimate"]
+        years = [int(fy.split("-")[0]) for _, fy, _ in cols]
+        if len(revised) != 1 or years == list(range(years[0], years[0] + len(years))):
+            return cmap
+        start_year = years[revised[0]]
+        return {j: (fy_str(start_year + rank - revised[0]), etype) for rank, (j, fy, etype) in enumerate(cols)}
+
     sequenced = sorted((j, fy, etype) for j, (fy, etype) in cmap.items()
                         if etype != "revised_estimate")
     budget_ranks = [rank for rank, (j, fy, etype) in enumerate(sequenced) if etype == "budget"]
-    if not budget_ranks:
-        return cmap
     budget_rank = budget_ranks[0]
     start_year = int(sequenced[budget_rank][1].split("-")[0])
-
-    def fy_str(y):
-        return f"{y}-{(y + 1) % 100:02d}"
 
     out = dict(cmap)
     for rank, (j, fy, etype) in enumerate(sequenced):
@@ -623,7 +636,30 @@ def _outcome_summary(rows, cmap):
             "administered_total": admin_total or {}}
 
 
-def parse_outcome_sheet(rows, sheet_name=None, outcome_names=None, fallback_cmap=None, lines_out=None):
+_SPLIT_TOTAL_RE = re.compile(r"^total\s+(?:expenses\s+)?for$", re.I)
+_BARE_PROGRAM_RE = re.compile(rf"^program\s*{PROG_NUM}$", re.I)
+
+
+def _join_split_total_labels(rows):
+    """A program total whose label wraps onto two rows -- "Total expenses
+    for" with no amounts, then "Program 2.1" with them (Immigration's
+    2017-18 PBS) -- becomes one "Total expenses for Program 2.1" row."""
+    out = list(rows)
+    for i in range(len(out) - 1):
+        a, b = out[i], out[i + 1]
+        la = next((norm(c) for c in a if c is not None and norm(c)), "")
+        lb_idx = next((j for j, c in enumerate(b) if c is not None and norm(c)), None)
+        if (_SPLIT_TOTAL_RE.match(la) and not any(to_amount(c) is not None for c in a)
+                and lb_idx is not None and _BARE_PROGRAM_RE.match(norm(b[lb_idx]))):
+            out[i] = [None] * len(a)
+            b = list(b)
+            b[lb_idx] = f"Total expenses for {norm(b[lb_idx])}"
+            out[i + 1] = b
+    return out
+
+
+def parse_outcome_sheet(rows, sheet_name=None, outcome_names=None, fallback_cmap=None, lines_out=None,
+                        prior=None):
     """Yield program records from one 'Budgeted expenses for Outcome N' sheet.
 
     Returns (outcome_number, outcome_description, records) or None if this is
@@ -634,7 +670,13 @@ def parse_outcome_sheet(rows, sheet_name=None, outcome_names=None, fallback_cmap
     block (see APPROPRIATION_TYPES): {program_number, line_no, line_label,
     appropriation_type, side, section_label, footnote, fiscal_year,
     estimate_type, amount_thousands}.
+
+    prior, if given, is {outcome_number: (records, lines)} already parsed
+    from earlier sheets of the same workbook -- an outcome table split
+    across sheets (DVA) has its programs on one sheet and its summary and
+    printed total on another, and steps 5b and 6 must count both.
     """
+    rows = _join_split_total_labels(rows)
     # 1. Confirm it's an outcome-expense sheet and get the outcome number.
     header_idx, cmap = find_column_map(rows)
     if not cmap and fallback_cmap:
@@ -694,6 +736,17 @@ def parse_outcome_sheet(rows, sheet_name=None, outcome_names=None, fallback_cmap
         # e.g. a workbook where every outcome sheet's title was copy-pasted
         # without updating "Outcome 1". Trust the two that agree.
         outcome_no = desc_outcome_no
+    if outcome_no is not None and prog_outcome_no is not None and prog_outcome_no != outcome_no:
+        # Same, with the table's own number ("Table 2.2.1") in place of the
+        # description: AGD's 2020-21 PAES titles Table 2.2.1 "Budgeted
+        # expenses for Outcome 1" over programs 2.1-2.3.
+        table_no = next((int(m.group(1)) for r in rows[:6] for c in r if isinstance(c, str)
+                         for m in [re.search(r"table\s+2\.(\d+)\.1\b", norm(c), re.I)] if m), None)
+        if table_no is None and sheet_name:
+            m = SHEET_NAME_OUTCOME_RE.search(sheet_name)
+            table_no = int(m.group(1)) if m else None
+        if table_no == prog_outcome_no and desc_outcome_no in (None, prog_outcome_no):
+            outcome_no = prog_outcome_no
     if outcome_no is None and sheet_name and header_precedes_program:
         # Some agencies (e.g. DVA, AIHW, Services Australia) name the sheet
         # '2.1.1' / '2.1.1 Prog Exp' / 'Table 2.1.1 NCCE' with no title text
@@ -707,6 +760,17 @@ def parse_outcome_sheet(rows, sheet_name=None, outcome_names=None, fallback_cmap
         # just says "Budgeted Expenses for <Agency>" with no outcome number
         # or usable sheet name at all (e.g. ADHA, NHFB).
         outcome_no = prog_outcome_no
+    if outcome_no is None and prior and header_idx is not None and first_program_idx is None:
+        # A continuation sheet holding only an outcome's summary and total
+        # (DVA's PAES: programs on one sheet, "Outcome 3 Totals by
+        # appropriation type" on the next, with no title) -- its total row
+        # names an outcome whose programs earlier sheets already gave.
+        for r in rows:
+            m = next((OUTCOME_TOTAL_RE.match(norm(c)) for c in r if isinstance(c, str)
+                      and OUTCOME_TOTAL_RE.match(norm(c))), None)
+            if m and int(m.group(1)) in prior:
+                outcome_no = int(m.group(1))
+                break
     if outcome_no is None:
         return None
 
@@ -723,7 +787,7 @@ def parse_outcome_sheet(rows, sheet_name=None, outcome_names=None, fallback_cmap
     explicit_pnums = set()
     outcome_total_row = None
     cur = None
-    if first_program_idx is None and header_idx is not None:
+    if first_program_idx is None and header_idx is not None and outcome_no not in (prior or {}):
         # No program headings at all (Department of the Senate): the outcome
         # is its one program -- named as earlier editions of these PBS did.
         cur = f"{outcome_no}.1"
@@ -752,7 +816,15 @@ def parse_outcome_sheet(rows, sheet_name=None, outcome_names=None, fallback_cmap
             hm = PROGRAM_HDR_RE.match(nc)
             if hm:
                 cur = hm.group(1)
-                programs.setdefault(cur, clean_program_name(hm.group(2)))
+                if cur in explicit_pnums:
+                    # The same number again: a program restructured within the
+                    # year range (CSIRO's 2021-22 PBS: old "Program 1" for the
+                    # estimated actual, the new one for later years). Its
+                    # figures are added to the first block's (below); the
+                    # current name is the later one.
+                    programs[cur] = clean_program_name(hm.group(2))
+                else:
+                    programs.setdefault(cur, clean_program_name(hm.group(2)))
                 section, side = None, None
                 break
             tm = PROGRAM_TOTAL_RE.match(nc)
@@ -765,6 +837,7 @@ def parse_outcome_sheet(rows, sheet_name=None, outcome_names=None, fallback_cmap
                 pnum = cur if cur is not None else (tm.group(1) if tm else None)
                 if pnum is None:
                     break
+                repeat = pnum in explicit_pnums
                 explicit_pnums.add(pnum)
                 last_program_total_idx = i
                 name = programs.get(pnum, programs.get(cur, None))
@@ -772,6 +845,13 @@ def parse_outcome_sheet(rows, sheet_name=None, outcome_names=None, fallback_cmap
                     amt = to_amount(r[j]) if j < len(r) else None
                     if amt is None:
                         continue
+                    if repeat:
+                        prev = next((rec for rec in records if rec["program_number"] == pnum
+                                     and rec["fiscal_year"] == fy and rec["estimate_type"] == etype), None)
+                        if prev is not None:
+                            prev["amount_thousands"] += amt
+                            prev["program_name"] = name
+                            continue
                     records.append({
                         "program_number": pnum,
                         "program_name": name,
@@ -819,6 +899,22 @@ def parse_outcome_sheet(rows, sheet_name=None, outcome_names=None, fallback_cmap
                 "amount_thousands": amt,
             })
 
+    # Programs of this outcome parsed from earlier sheets (not repeated here).
+    here = {rec["program_number"] for rec in records}
+    prior_recs, prior_lines = (prior or {}).get(outcome_no, ([], []))
+    prior_sum, prior_in = defaultdict(int), {"departmental": defaultdict(int), "corporate": defaultdict(int)}
+    for rec in prior_recs:
+        if rec["program_number"] not in here:
+            prior_sum[(rec["fiscal_year"], rec["estimate_type"])] += rec["amount_thousands"]
+    for ln in prior_lines:
+        if ln["program_number"] in here:
+            continue
+        k = (ln["fiscal_year"], ln["estimate_type"])
+        if ln["side"] == "departmental":
+            prior_in["departmental"][k] += ln["amount_thousands"]
+        if ln["appropriation_type"] == "payment_to_corporate_entities" and not re.match(r"less\b", ln["line_label"], re.I):
+            prior_in["corporate"][k] += ln["amount_thousands"]
+
     # 5b. Programs whose blocks end in "Administered total" / "Departmental
     # total" rather than a program total row (NDIS Quality and Safeguards
     # Commission): each takes the sum of its lines, provided that makes the
@@ -830,7 +926,7 @@ def parse_outcome_sheet(rows, sheet_name=None, outcome_names=None, fallback_cmap
             if ln["program_number"] in untotalled:
                 for k, v in ln["amounts"].items():
                     line_sum[ln["program_number"]][k] += v or 0
-        prog_sum = defaultdict(int)
+        prog_sum = defaultdict(int, prior_sum)
         for rec in records:
             prog_sum[(rec["fiscal_year"], rec["estimate_type"])] += rec["amount_thousands"]
         ok = []
@@ -858,9 +954,9 @@ def parse_outcome_sheet(rows, sheet_name=None, outcome_names=None, fallback_cmap
     # a duplicated digit) -- they're recorded as "Departmental (Outcome N)"
     # (N.0, the name the measure tables use) and "Payments to corporate
     # entities (Outcome N)" (N.CE), using the summary's own amounts.
-    if cmap and records and outcome_total_row is not None and outcome_total_idx is not None:
+    if cmap and (records or prior_sum) and outcome_total_row is not None and outcome_total_idx is not None:
         summary = _outcome_summary(rows[(last_program_total_idx or 0) + 1:outcome_total_idx], cmap)
-        in_programs = {"departmental": defaultdict(int), "corporate": defaultdict(int)}
+        in_programs = {name: defaultdict(int, vals) for name, vals in prior_in.items()}
         for ln in lines:
             for k, v in ln["amounts"].items():
                 if v is None:
@@ -872,7 +968,7 @@ def parse_outcome_sheet(rows, sheet_name=None, outcome_names=None, fallback_cmap
         admin_total = summary.pop("administered_total")
         parts = {name: {k: v - in_programs[name].get(k, 0) for k, v in vals.items()}
                  for name, vals in summary.items() if vals}
-        prog_sum = defaultdict(int)
+        prog_sum = defaultdict(int, prior_sum)
         for rec in records:
             prog_sum[(rec["fiscal_year"], rec["estimate_type"])] += rec["amount_thousands"]
         if admin_total:
@@ -883,18 +979,61 @@ def parse_outcome_sheet(rows, sheet_name=None, outcome_names=None, fallback_cmap
                      - parts.get("corporate", {}).get(k, 0) for k, v in admin_total.items()}
             if any(abs(v) > 2 for v in other.values()):
                 parts["administered"] = other
-        checked = []
-        for j, k in cmap.items():
-            tot = to_amount(outcome_total_row[j]) if j < len(outcome_total_row) else None
-            if tot is None or k not in prog_sum:
+        # A component is an amount the summary adds on top of the programs, so
+        # never negative -- a negative one is a balancing artefact: the summary
+        # belongs to a different table (DAFF's October 2022-23 PBS keeps the
+        # former department's zeroed tables under the same outcome numbers;
+        # DESE's PAES carries ARC's), or it cancels another component (DISR's
+        # 2025-26 PAES programs already hold their departmental costs, so the
+        # residual administered part is minus the departmental part). Take the
+        # smallest set of non-negative components that explains the gap.
+        parts = {name: vals for name, vals in parts.items()
+                 if all(v >= -2 for v in vals.values()) and any(abs(v) > 2 for v in vals.values())}
+
+        # A summary that leaves out one of the programs' lines (Health's
+        # 2024-25 PAES: "Aged Care Act 2024" is in program 3.2's total but not
+        # Outcome 3's) still confirms the components, with that line's amount
+        # allowed for; check_totals reports the outcome as documents_differ.
+        # Candidates are administered program lines only: a departmental or
+        # corporate-payment line could stand in for the very component being
+        # confirmed and let it be counted twice.
+        by_label = defaultdict(lambda: defaultdict(int))
+        for ln in lines:
+            if ln["side"] == "departmental" or ln["appropriation_type"] == "payment_to_corporate_entities":
                 continue
-            expl = sum(p.get(k, 0) for p in parts.values())
-            plausible = 0 <= tot <= 3 * max(1, abs(prog_sum[k]) + abs(expl))
-            if plausible:
-                # Rounding across lines, or the PBS's own small inconsistencies
-                # (DVA's 2029-30 Outcome 1 total is $1.8m off its own lines).
-                checked.append(abs(tot - prog_sum[k] - expl) <= max(2 * max(1, len(lines)), 0.0005 * abs(tot)))
-        if parts and len(checked) >= 2 and all(checked) and any(abs(v) > 2 for p in parts.values() for v in p.values()):
+            for k, v in ln["amounts"].items():
+                by_label[ln["line_label"]][k] += v or 0
+
+        def explains(names):
+            residual = {}
+            for j, k in cmap.items():
+                tot = to_amount(outcome_total_row[j]) if j < len(outcome_total_row) else None
+                if tot is None or k not in prog_sum:
+                    continue
+                expl = sum(parts[n].get(k, 0) for n in names)
+                if 0 <= tot <= 3 * max(1, abs(prog_sum[k]) + abs(expl)):
+                    residual[k] = (prog_sum[k] + expl - tot, tot)
+            # Rounding across lines, or the PBS's own small inconsistencies
+            # (DVA's 2029-30 Outcome 1 total is $1.8m off its own lines;
+            # Health's 2024-25 PAES programs exceed its administered summary
+            # by $11-13m a year).
+            # One year may be off by up to 1% when every other year agrees
+            # (DVA's 2025-26 PAES: programs exceed the administered summary
+            # by $31m in 2025-26 only).
+            def ok(omitted):
+                off = [abs(r - omitted.get(k, 0)) > max(2 * max(1, len(lines)), 0.0025 * abs(tot))
+                       for k, (r, tot) in residual.items()]
+                worst = max(abs(r - omitted.get(k, 0)) / max(1, abs(tot)) for k, (r, tot) in residual.items())
+                return not any(off) or (len(off) >= 4 and sum(off) == 1 and worst <= 0.01)
+            return len(residual) >= 2 and (ok({}) or any(
+                any(abs(v) > 2 for v in amts.values()) and ok(amts)
+                and not any(all(abs(amts.get(k, 0) - parts[n].get(k, 0)) <= 2 for k in residual) for n in names)
+                for amts in by_label.values()))
+
+        chosen = next((c for n in range(1, len(parts) + 1) for c in itertools.combinations(parts, n) if explains(c)),
+                      None)
+        if chosen:
+            parts = {n: parts[n] for n in chosen}
             labels = {"departmental": (f"{outcome_no}.0", f"Departmental (Outcome {outcome_no})", "departmental",
                                        "departmental", f"Departmental expenses (Outcome {outcome_no} summary)"),
                       "corporate": (f"{outcome_no}.CE", f"Payments to corporate entities (Outcome {outcome_no})",
@@ -1020,6 +1159,24 @@ def parse_cost_summary_sheet(rows):
     return records
 
 
+def _split_outcome_tables(rows):
+    """Split a sheet holding several outcomes' tables (FCA: Tables 2.1, 2.4,
+    2.6, 2.8 on one sheet) at each title naming a new outcome number. A
+    sheet with one outcome (or a repeated title for the same outcome) is
+    returned whole."""
+    starts, last = [], None
+    for idx, r in enumerate(rows):
+        m = next((OUTCOME_TITLE_RE.search(norm(c)) for c in r if isinstance(c, str)
+                  and OUTCOME_TITLE_RE.search(norm(c))), None)
+        if m and int(m.group(1)) != last:
+            last = int(m.group(1))
+            starts.append(idx)
+    if len(starts) < 2:
+        return [rows]
+    starts[0] = 0
+    return [rows[a:b] for a, b in zip(starts, starts[1:] + [len(rows)])]
+
+
 def parse_workbook(path, lines_out=None):
     """Return list of records for every outcome/program in a workbook.
     lines_out, if given, receives every program's expense lines (see
@@ -1028,13 +1185,17 @@ def parse_workbook(path, lines_out=None):
     outcome_names = extract_outcome_names(sheets)
     fallback_cmap = find_workbook_column_map(sheets)
     out = []
-    for name, rows in sheets.items():
-        sheet_lines = [] if lines_out is not None else None
+    prior = defaultdict(lambda: ([], []))
+    for name, sheet_rows in sheets.items():
+      for rows in _split_outcome_tables(sheet_rows):
+        sheet_lines = []
         parsed = parse_outcome_sheet(rows, sheet_name=name, outcome_names=outcome_names,
-                                      fallback_cmap=fallback_cmap, lines_out=sheet_lines)
+                                      fallback_cmap=fallback_cmap, lines_out=sheet_lines, prior=prior)
         if not parsed:
             continue
         outcome_no, outcome_desc, recs = parsed
+        prior[outcome_no][0].extend(recs)
+        prior[outcome_no][1].extend(sheet_lines)
         if lines_out is not None:
             lines_out += [ln | {"outcome_number": outcome_no, "sheet_name": name} for ln in sheet_lines]
         for rec in recs:

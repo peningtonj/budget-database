@@ -613,6 +613,41 @@ def resolve_measure_programs(con):
     return resolved, len(updates)
 
 
+def fill_outcome_descriptions(con):
+    """Most workbooks don't print the outcome statement -- it's in the PDF
+    PBS -- so many outcomes have none in a given edition. Take it from the
+    same agency's same-numbered outcome in the nearest edition that prints
+    one, only where the two share a program (by name), so a renumbered
+    outcome structure isn't given another outcome's statement. Marked
+    outcome_description_source = 'other_edition', with the edition."""
+    con.execute("UPDATE program_expenses SET outcome_description_source = 'published', "
+                "outcome_description_edition = edition WHERE outcome_description IS NOT NULL")
+    progs = defaultdict(set)
+    desc = {}
+    for ed, by, agency, o, name, d in con.execute(
+            "SELECT DISTINCT edition, budget_year, agency, outcome_number, lower(program_name), outcome_description "
+            "FROM program_expenses WHERE agency IS NOT NULL"):
+        if name and not re.match(r"(departmental|payments to corporate entities|administered, not allocated)", name):
+            progs[(ed, agency, o)].add(name)
+        if d:
+            desc[(ed, agency, o)] = (by, d)
+    missing = {(ed, agency, o): by for ed, by, agency, o in con.execute(
+        "SELECT DISTINCT edition, budget_year, agency, outcome_number FROM program_expenses "
+        "WHERE outcome_description IS NULL AND agency IS NOT NULL")}
+    updates = []
+    for (ed, agency, o), by in missing.items():
+        cands = [(abs(int(by[:4]) - int(dby[:4])), "MYEFO" in ed2, -int(dby[:4]), ed2, d)
+                 for (ed2, ag2, o2), (dby, d) in desc.items()
+                 if ag2 == agency and o2 == o and progs[(ed, agency, o)] & progs[(ed2, agency, o)]]
+        if cands:
+            _, _, _, ed2, d = min(cands)
+            updates.append((d, ed2, ed, agency, o))
+    con.executemany("UPDATE program_expenses SET outcome_description = ?, outcome_description_source = 'other_edition', "
+                    "outcome_description_edition = ? WHERE edition = ? AND agency = ? AND outcome_number = ? "
+                    "AND outcome_description IS NULL", updates)
+    return len(updates), len(missing)
+
+
 def main():
     con = sqlite3.connect(DB_PATH)
     n_docs = build_source_documents(con)
@@ -622,6 +657,7 @@ def main():
         con.execute(f"UPDATE {table} SET amount_m = amount_thousands / 1000.0")
     n_dropped, dropped_abs = dedupe_impacts(con)
     resolved, n_progs = resolve_measure_programs(con)
+    n_filled, n_missing = fill_outcome_descriptions(con)
     con.commit()
     con.execute("VACUUM")
     con.close()
@@ -633,6 +669,7 @@ def main():
         print("Unresolved agency strings:", ", ".join(f"{a!r}" for a, _ in unresolved.most_common(25)))
     print(f"measure_impacts dedupe  : {n_dropped:,} rows (${dropped_abs / 1e6:,.1f}bn gross)")
     print(f"measure_programs named  : {resolved:,} / {n_progs:,}")
+    print(f"outcome descriptions    : {n_filled:,} of {n_missing:,} missing filled from another edition")
 
 
 if __name__ == "__main__":

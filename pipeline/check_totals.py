@@ -19,13 +19,17 @@ differences inside the published documents:
   match               within rounding
   parse_short /       our programs fall short of / exceed the document's own
   parse_over          figure -- something to fix in the parser
-  documents_differ    our programs equal the printed outcome totals, but those
-                      don't add up to the entity's reported total -- the PBS's
-                      own tables disagree (EXPLAINED records known reasons)
+  documents_differ    the PBS's own tables disagree: our programs equal the
+                      printed outcome totals but those don't add up to the
+                      entity's reported total (EXPLAINED records known
+                      reasons), or a printed outcome total leaves out an
+                      expense line its programs include
   source_error        a printed total that can't be right and has no patch yet
   corrected           a printed total a patch corrects (patches/*.py,
                       OUTCOME_TOTAL_CORRECTIONS) and our programs match -- e.g.
                       DHDA's 2026-27 PBS prints 2027-28 Outcome 3 as $464bn
+  source_incomplete   the published workbook doesn't hold all the entity's
+                      programs (SOURCE_INCOMPLETE)
   no_outcome_totals   the entity prints no outcome totals to compare against
   no_reported_total   no income statement / administered schedule found
 
@@ -51,6 +55,24 @@ EXPLAINED = {
         "Defence's program cost summaries net write-down reversals off departmental expenses (the income "
         "statement shows them as a gain) and its administered programs are net of administered revenue "
         "(military superannuation contributions); the reported total is gross"),
+}
+
+
+# Workbooks that don't contain all of the entity's programs (the published
+# file itself is incomplete). Their checks are reported as source_incomplete.
+SOURCE_INCOMPLETE = {
+    "TSY PAES 2018-19.xlsx": (
+        "the workbook holds programs 1.1-1.4 only; programs 1.5-1.10 (GST and other payments to the "
+        "States, ~$105bn) and most of the outcome summary are missing from the published file"),
+}
+
+
+# Outcomes whose printed total disagrees with the table's own lines, checked
+# by hand: {(source_file, outcome_number): note}. Reported as documents_differ.
+KNOWN_OUTCOME_DIFFERENCES = {
+    ("2017-18 PBS tables - ATO.xlsx", 1): (
+        "the summary's Departmental total omits the 'Expenses not requiring appropriation' line it lists "
+        "($202m in 2017-18) and its Administered total omits program 1.18 ($7m); ours is the programs' sum"),
 }
 
 
@@ -113,6 +135,7 @@ def main():
         printed_m       REAL,           -- printed outcome total(s)
         reported_m      REAL,           -- entity's reported total expenses (entity level)
         status          TEXT NOT NULL,  -- match | corrected | parse_short | parse_over | documents_differ | source_error |
+                                        -- source_incomplete |
                                         -- no_outcome_totals | no_reported_total
         note            TEXT
     );
@@ -126,6 +149,24 @@ def main():
         ours_out[(src, o, fy)] = amt
         ours_ent[(src, fy)] += amt
 
+    # Sheets each outcome's programs came from: a printed total is read from
+    # these first (AWE's 2020-21 PAES mislabels a subtotal on its Outcome 1
+    # sheet "Total expenses for Outcome 3"), then from sheets with no programs.
+    outcome_sheets, sheet_outcomes = defaultdict(set), defaultdict(set)
+    for src, o, sheet in con.execute("SELECT DISTINCT source_file, outcome_number, sheet_name FROM program_expenses"):
+        outcome_sheets[(src, o)].add(sheet)
+        sheet_outcomes[(src, sheet)].add(o)
+
+    # Each outcome's expense lines by label, to recognise a printed total
+    # that leaves one out (Health's 2017-18 PBS: the Medical Research Future
+    # Fund is in program 1.1's total but not the outcome's).
+    line_sums = defaultdict(lambda: defaultdict(int))
+    for src, o, fy, label, amt in con.execute(
+            "SELECT source_file, outcome_number, fiscal_year, line_label, sum(amount_thousands) "
+            "FROM program_expense_lines WHERE is_primary = 1 "
+            "AND coalesce(section_label, '') != 'Outcome totals by appropriation type' GROUP BY 1, 2, 3, 4"):
+        line_sums[(src, o, fy)][label] += amt
+
     rep_rows, checks = [], []
     for edition, _port, path, rel in iter_files():
         src = os.path.basename(path)
@@ -136,7 +177,7 @@ def main():
         except Exception:  # noqa: BLE001 -- reported by build_db
             continue
         ag = agency[src]
-        printed = defaultdict(dict)     # outcome -> {fy: $'000}
+        found = defaultdict(dict)       # (outcome, from one of its own sheets) -> {fy: $'000}
         for name, rows in sheets.items():
             _, cmap = find_column_map(rows)
             if not cmap:
@@ -147,9 +188,22 @@ def main():
                 if not m:
                     continue
                 o = int(m.group(1))
+                # 0 = one of this outcome's own sheets, 1 = a sheet with no
+                # programs (a summary-only continuation, DVA), 2 = another
+                # outcome's sheet -- never used: the Federal Court's 2023-24
+                # Table 2.4.1 ends in "Total expenses for Outcome 1".
+                tier = (0 if name in outcome_sheets.get((src, o), ()) else
+                        1 if not sheet_outcomes.get((src, name)) else 2)
+                if tier == 2:
+                    continue
                 for j, (fy, _et) in cmap.items():
-                    if j < len(r) and isinstance(r[j], (int, float)) and fy not in printed[o]:
-                        printed[o][fy] = r[j]
+                    if j < len(r) and isinstance(r[j], (int, float)) and fy not in found[(o, tier)]:
+                        found[(o, tier)][fy] = r[j]
+        printed = defaultdict(dict)     # outcome -> {fy: $'000}
+        for (o, tier), vals in sorted(found.items(), key=lambda kv: kv[0][1]):
+            for fy, v in vals.items():
+                printed[o].setdefault(fy, v)
+        outcome_status = {}
         corrections = outcome_total_corrections(rel)
         for (o, fy), (was, now) in corrections.items():
             if printed.get(o, {}).get(fy) == was:
@@ -160,15 +214,32 @@ def main():
                 if ours is None:
                     continue
                 corrected = (o, fy) in corrections and printed[o][fy] == corrections[(o, fy)][1]
+                corrected_note = None
                 status = ("corrected" if corrected and abs(ours - v) <= 2 * 50 else
                           "match" if abs(ours - v) <= 2 * 50 else
-                          "source_error" if v > 3 * max(1, abs(ours)) else
+                          "source_error" if v > 3 * max(1, abs(ours)) or (v == 0 and abs(ours) > 1000) else
                           "parse_short" if ours < v else "parse_over")
-                note = (f"printed {corrections[(o, fy)][0]:,} corrected to {corrections[(o, fy)][1]:,} by patch "
+                if status == "parse_over":
+                    left_out = next((lab for lab, amt in line_sums[(src, o, fy)].items()
+                                     if amt and abs(ours - v - amt) <= 2 * 50), None)
+                    if left_out:
+                        status = "documents_differ"
+                        corrected_note = (f"the printed outcome total leaves out '{left_out}', which the program "
+                                          f"totals include")
+                if status in ("parse_short", "parse_over") and (src, o) in KNOWN_OUTCOME_DIFFERENCES:
+                    status, corrected_note = "documents_differ", KNOWN_OUTCOME_DIFFERENCES[(src, o)]
+                if src in SOURCE_INCOMPLETE and status in ("parse_short", "parse_over"):
+                    status = "source_incomplete"
+                note = (corrected_note if status == "documents_differ" else
+                        SOURCE_INCOMPLETE[src] if status == "source_incomplete" else
+                        f"printed {corrections[(o, fy)][0]:,} corrected to {corrections[(o, fy)][1]:,} by patch "
                         f"{patch_name(rel)}" if corrected else
+                        "printed total is zero though the programs aren't (a blank in the source)"
+                        if status == "source_error" and v == 0 else
                         "printed total implausible against the programs and the other years -- add a patch"
                         if status == "source_error" else None)
                 checks.append((edition, src, ag, "outcome", o, fy, ours / 1000, v / 1000, None, status, note))
+                outcome_status[(o, fy)] = status
         reported = _entity_totals(sheets, edition)
         for fy, (dep, adm) in sorted(reported.items()):
             total = (dep or 0) + (adm or 0)
@@ -185,30 +256,38 @@ def main():
             rep = sum(x or 0 for x in reported[fy])
             tol = max(100, 0.0005 * abs(rep))
             note = None
+            ours_outcomes = sorted({o for (s_, o, y) in ours_out if s_ == src and y == fy})
+            st = {o: outcome_status.get((o, fy)) for o in ours_outcomes}
+            failed = [o for o, x in st.items() if x in ("parse_short", "parse_over", "source_incomplete")]
+            unchecked = [o for o, x in st.items() if x is None]
             if abs(ours - rep) <= tol:
                 status = "match"
-            elif pr is None:
-                status, note = "no_outcome_totals", EXPLAINED.get(ag)
-            elif abs(pr - rep) <= tol and abs(ours - pr) > tol:
-                status = "parse_short"
-            elif abs(ours - pr) <= tol:
-                status, note = "documents_differ", EXPLAINED.get(ag)
+            elif src in SOURCE_INCOMPLETE:
+                status, note = "source_incomplete", SOURCE_INCOMPLETE[src]
+            elif failed:
+                status = "parse_short" if ours < rep else "parse_over"
+                note = f"outcome(s) {', '.join(map(str, failed))} differ from their printed totals"
+            elif unchecked:
+                status = "no_outcome_totals"
+                note = EXPLAINED.get(ag) or (f"outcome(s) {', '.join(map(str, unchecked))} print no total to check "
+                                             f"against" + ("; the others match" if len(unchecked) < len(st) else ""))
             else:
-                status, note = "parse_short", "programs differ from both the printed outcome totals and the reported total"
+                status, note = "documents_differ", EXPLAINED.get(ag)
             checks.append((edition, src, ag, "entity", None, fy, ours / 1000, pr and pr / 1000, rep / 1000, status, note))
 
     con.executemany("INSERT INTO entity_reported_totals VALUES (?,?,?,?,?,?,?)", rep_rows)
     con.executemany("INSERT INTO total_checks VALUES (?,?,?,?,?,?,?,?,?,?,?)", checks)
     con.commit()
 
-    print("edition                  outcome checks (match/all)   entity checks, budget year (match / parse_short / "
-          "documents_differ / other)")
+    print("edition                  outcome checks (match/all)   entity checks, budget year (match / parse short or "
+          "over / documents_differ / other)")
     for ed, in con.execute("SELECT DISTINCT edition FROM total_checks ORDER BY edition"):
         by = budget_year(ed)
-        o = con.execute("SELECT sum(status='match'), count(*) FROM total_checks WHERE edition=? AND level='outcome'",
-                        (ed,)).fetchone()
-        e = con.execute("""SELECT sum(status='match'), sum(status='parse_short'), sum(status='documents_differ'),
-                                  sum(status NOT IN ('match','parse_short','documents_differ')), count(*)
+        o = con.execute("SELECT sum(status IN ('match','corrected')), count(*) FROM total_checks "
+                        "WHERE edition=? AND level='outcome'", (ed,)).fetchone()
+        e = con.execute("""SELECT sum(status='match'), sum(status IN ('parse_short','parse_over')),
+                                  sum(status='documents_differ'),
+                                  sum(status NOT IN ('match','parse_short','parse_over','documents_differ')), count(*)
                            FROM total_checks WHERE edition=? AND level='entity' AND fiscal_year=?""", (ed, by)).fetchone()
         print(f"{ed:24s} {o[0] or 0:5d} / {o[1]:<5d}                  {e[0] or 0:4d} / {e[1] or 0:3d} / {e[2] or 0:3d} / "
               f"{e[3] or 0:3d}   (of {e[4]})")
