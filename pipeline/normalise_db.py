@@ -41,6 +41,7 @@ from collections import Counter, defaultdict
 
 from build_db import ROOT, DB_PATH, iter_files, clean_agency, budget_year
 from build_bp2_db import EDITIONS as BP2_EDITIONS
+from build_bp1_db import AGENCY as BP1_AGENCY, BP1_DIR, PORTFOLIO as BP1_PORTFOLIO, SOURCES as BP1_SOURCES
 from portfolio_aliases import PORTFOLIO_ALIASES, canon_portfolio
 from rename_source_files import original_name
 
@@ -210,7 +211,7 @@ def build_source_documents(con):
     CREATE TABLE source_documents (
         source_file        TEXT PRIMARY KEY,  -- bare filename, unique across every ingested document
         original_filename  TEXT NOT NULL,     -- name in the official download (before rename_source_files.py)
-        document_type      TEXT NOT NULL,     -- 'PBS' | 'PAES' | 'Budget Paper No. 2' | 'MYEFO Appendix A'
+        document_type      TEXT NOT NULL,     -- 'PBS' | 'PAES' | 'Budget Paper No. 1' | 'Budget Paper No. 2' | 'MYEFO Appendix A'
         edition            TEXT NOT NULL,
         budget_year        TEXT NOT NULL,
         portfolio          TEXT,              -- canonical portfolio (NULL for whole-of-government papers)
@@ -263,6 +264,10 @@ def build_source_documents(con):
         rows.append((name, original_name(path), "PAES" if edition.endswith("MYEFO") else "PBS",
                      edition, by, canon_portfolio(portfolio_raw) or None, portfolio_raw or None,
                      agency, short))
+    for edition, _url, name in BP1_SOURCES:
+        path = os.path.join(BP1_DIR, name)
+        rows.append((name, original_name(path), "Budget Paper No. 1", edition, budget_year(edition),
+                     BP1_PORTFOLIO, BP1_PORTFOLIO, BP1_AGENCY, BP1_AGENCY))
     for pdf, edition in BP2_EDITIONS:
         rows.append((os.path.basename(pdf), original_name(pdf),
                      "MYEFO Appendix A" if edition.endswith("MYEFO") else "Budget Paper No. 2",

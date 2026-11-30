@@ -28,6 +28,7 @@ pipeline/                The data ingestion pipeline (run from the repo root)
   parse_measures.py        Table 1.2 measures parser       -> used by build_measures_db
   parse_bp2.py             Budget Paper No. 2 PDF parser   -> used by build_bp2_db
   build_db.py              -> program_expenses
+  build_bp1_db.py          -> the Contingency Reserve (Budget Paper No. 1) as a program
   build_measures_db.py     -> measure_impacts, measure_programs
   build_bp2_db.py          -> measure_text (+ components, financials, related)
   build_agency_aliases.py  -> agency_aliases (formal <-> short agency names)
@@ -103,6 +104,7 @@ steps read tables the earlier ones create:
 ```sh
 python3 pipeline/warm_sheet_cache.py       # open every workbook once, in parallel (cached in .cache/sheets)
 python3 pipeline/build_db.py               # program_expenses
+python3 pipeline/build_bp1_db.py --download # Contingency Reserve from Budget Paper No. 1 (a program)
 python3 pipeline/build_measures_db.py      # measure_impacts, measure_programs
 python3 pipeline/build_bp2_db.py           # measure_text*
 python3 pipeline/build_agency_aliases.py   # agency_aliases

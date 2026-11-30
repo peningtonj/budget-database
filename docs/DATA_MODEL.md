@@ -43,6 +43,7 @@ Three rules hold throughout:
 |---|---|---|
 | Portfolio Budget Statements (PBS), one workbook per agency per Budget | `data/pbs/Budget/<edition>/<portfolio>/` | Program expenses by outcome and program (Table 2.x "Budgeted expenses for Outcome N"), measures by agency (Table 1.2), the agency's formal name (Table 1.1 title) |
 | Portfolio Additional Estimates Statements (PAES), published with MYEFO | `data/pbs/MYEFO/<edition>/<portfolio>/` | The same tables, mid-year: a prior-year actual, a revised current-year estimate, forward estimates |
+| Budget Paper No. 1, "Expenses and Net Capital Investment" (Statement 6; 5 in some years) | `data/papers/BP1/` (downloaded by `build_bp1_db.py --download`) | The Contingency Reserve, row "Contingency reserve" in "Summary of expenses – other purposes" |
 | Budget Paper No. 2 / MYEFO Appendix A | `data/papers/{Budget,MYEFO}/` | Every measure's write-up, headline financial table ($m) and citations of earlier measures |
 
 Editions run from 2014-15 (Budget Papers) or 2017-18 (PBS/PAES) to the
@@ -76,6 +77,7 @@ warm, a full rebuild takes about 6 minutes.
 |---|---|---|
 | `warm_sheet_cache.py` | every workbook | `.cache/sheets/`: each workbook's cell values, opened once in parallel (`parse_pbs.load_sheets`) |
 | `build_db.py` | outcome tables | `program_expenses`, `program_expense_lines` |
+| `build_bp1_db.py` | Budget Paper No. 1 | the Contingency Reserve program in `program_expenses` |
 | `build_measures_db.py` | Table 1.2 | `measure_impacts`, `measure_programs` |
 | `build_bp2_db.py` | Budget Paper PDFs | `measure_text`, `measure_text_component`, `measure_text_related`, `measure_text_headline_financial` |
 | `build_agency_aliases.py` | Table 1.1 titles | `agency_aliases` |
@@ -470,6 +472,17 @@ The instructions ask the model to pick the treatment for the question and say wh
 - Matching only uses Budget editions; PAES rely on rules and propagation.
 - Purchases of services are only known per agency (not program) and only for the two years a resource statement covers.
 - Some large receipts with no identified payer are listed for review rather than tagged: Finance's non-appropriation receipts ($68bn), the National Blood Authority's ($2.4bn, partly from states), the NIAA's ($1bn). Corporate entities funded through a department that shows the payment only in its resource statement (CSIRO, NRFC, ANSTO…) aren't counted twice in our data, so there's nothing to tag.
+
+### 5.15 The Contingency Reserve (`build_bp1_db.py`)
+
+The Budget's total expenses include the Contingency Reserve: provisions for decisions taken but not yet announced, the conservative bias allowance and other amounts not yet allocated to agencies. No agency reports it, so it's ingested from Budget Paper No. 1, "Expenses and Net Capital Investment", table "Summary of expenses – other purposes", row "Contingency reserve" ($m). It's a program "Contingency Reserve" (program number `CR`) in portfolio and agency "Whole of Government" / "Contingency Reserve". Each Budget gives the year before the budget year (estimated actual), the budget year, and three forward years. `SOURCES` in the script lists each Budget's document, page and download URL:
+
+- Statement 6 in most years; Statement 5 in 2019-20, the 2022-23 March Budget and 2025-26.
+- The whole paper for 2017-18, 2018-19 and 2023-24, which are only published that way.
+
+MYEFO editions aren't covered, so MYEFO-based figures carry no reserve.
+
+With it, program expenses net of transfers run a steady $15–17bn (about 2%) a year above the Budget's total expenses in the 2026-27 Budget, for 2025-26 to 2029-30. Without it, the gap drifted from +$19bn to −$6bn as the reserve grows. The steady remainder matches items agencies expense under accounting standards that the Budget treats as "other economic flows": DVA's revaluations of its compensation liabilities and the ATO's bad and doubtful debts and remissions ($13–22bn a year). That attribution is inferred from the program names and the reconciliation, not stated in the Budget Papers.
 
 ## 6. Checking a change
 

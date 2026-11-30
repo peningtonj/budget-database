@@ -257,6 +257,9 @@ mcp = MCPServer(
         "summarise_expenses excludes them by default (transfers='include' for the plain sum) and reports what "
         "it excluded; get_program and list_transfers show the tagged lines. Choose the treatment for the question "
         "and say which you used.\n"
+        "- The Contingency Reserve (Budget Paper No. 1) is a program in portfolio 'Whole of Government': "
+        "provisions for decisions not yet announced and the conservative bias allowance, which the Budget's "
+        "total expenses include but no agency reports. It grows in the forward years.\n"
         "- Totals: summarise_expenses by outcome, agency, portfolio or whole of government, "
         "for any fiscal years: best-available figures (actuals, else latest estimates), the most "
         "recent round's view (basis='latest'), or any one edition's.\n"
@@ -821,9 +824,11 @@ def summarise_expenses(
             else ""),
     }
     if group_by in ("whole_of_government", "portfolio"):
-        out["caution"] = ("program expenses also include accounting adjustments (e.g. revaluations of liability "
-                          "provisions), so even net of transfers they won't exactly equal the Budget's total "
-                          "expenses (2026-27 Budget: about 1.4% higher)")
+        out["caution"] = ("totals include the Contingency Reserve (portfolio 'Whole of Government', from Budget "
+                          "Paper No. 1) -- provisions the Budget counts but no agency reports. Net of transfers, they "
+                          "run about $15-17bn (~2%) a year above the Budget's total expenses, mostly items agencies "
+                          "expense under accounting standards that the Budget treats as other economic flows "
+                          "(DVA's compensation-liability revaluations, the ATO's bad and doubtful debts)")
     out["sources_count"] = len({f for r in rows for f in (r["files"] or "").split(",")})
     out["sources_note"] = "drill down (filters) or use get_program for workbook-level citations"
     return _check_size(out, "fewer fiscal years, a filter, or a smaller limit")
