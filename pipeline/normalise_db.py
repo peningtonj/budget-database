@@ -279,11 +279,48 @@ def build_source_documents(con):
     return len(rows)
 
 
+# A bare folder name ("Health", "Industry") is ambiguous across eras, so
+# canon_portfolio leaves it alone -- but within one edition it isn't: it's
+# the portfolio as named at the time. {bare name: [(first edition, full
+# name), ...]} in publication order; editions before the first entry keep
+# the bare name.
+PORTFOLIO_ERAS = {
+    "Health": [("2022-23 October Budget", "Health and Aged Care"),
+               ("2025-26 MYEFO", "Health, Disability and Ageing")],
+    "Industry": [("2017-18 Budget", "Industry, Innovation and Science"),
+                 ("2020-21 Budget", "Industry, Science, Energy and Resources"),
+                 ("2022-23 October Budget", "Industry, Science and Resources")],
+    "Employment": [("2022-23 October Budget", "Employment and Workplace Relations")],
+    "Agriculture": [("2022-23 October Budget", "Agriculture, Fisheries and Forestry")],
+}
+
+
+def _edition_key(edition):
+    """Publication order: March Budget, Budget, October Budget, then MYEFO."""
+    by = budget_year(edition)
+    rank = 0 if "March" in edition else 2 if "October" in edition else 3 if "MYEFO" in edition else 1
+    return int(by[:4]), rank
+
+
+def portfolio_in_force(portfolio, edition):
+    era = None
+    for first, name in PORTFOLIO_ERAS.get(portfolio, ()):
+        if _edition_key(edition) >= _edition_key(first):
+            era = name
+    return era or portfolio
+
+
 def normalise_portfolios(con):
     for table in ("program_expenses", "measure_impacts", "measure_programs", "measure_text"):
         raws = [r for (r,) in con.execute(f"SELECT DISTINCT portfolio_raw FROM {table}")]
         con.executemany(f"UPDATE {table} SET portfolio = ? WHERE portfolio_raw IS ?",
                         [(canon_portfolio(r) if r else None, r) for r in raws])
+        cols = {c[1] for c in con.execute(f"PRAGMA table_info({table})")}
+        if "edition" in cols:
+            pairs = con.execute(f"SELECT DISTINCT portfolio, edition FROM {table} WHERE portfolio IN "
+                                f"({','.join('?' * len(PORTFOLIO_ERAS))})", list(PORTFOLIO_ERAS)).fetchall()
+            con.executemany(f"UPDATE {table} SET portfolio = ? WHERE portfolio = ? AND edition = ?",
+                            [(portfolio_in_force(p, ed), p, ed) for p, ed in pairs])
 
 
 _STOP = {"and", "of", "for", "on", "in", "to", "the"}

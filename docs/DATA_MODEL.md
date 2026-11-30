@@ -158,8 +158,11 @@ lives in the code.
 
 Genuinely different portfolio names from different eras stay distinct
 ("Health" / "Health and Aged Care" / "Health, Disability and Ageing").
-Bare ambiguous names ("Industry", "Education") are deliberately left
-unmapped. A program's continuity across portfolio eras is handled by
+A bare folder name ("Health", "Industry", "Employment", "Agriculture") is
+ambiguous across eras but not within an edition, so `normalise_db` gives it
+the portfolio's full name in force for that edition (`PORTFOLIO_ERAS`:
+"Health" in the 2023-24 Budget is "Health and Aged Care"; in the 2025-26
+MYEFO, after the post-election changes, "Health, Disability and Ageing"). A program's continuity across portfolio eras is handled by
 program identity (§5.7), not by merging portfolios.
 
 `build_db.py` also corrects one case at ingest: when a Budget and the same
@@ -275,6 +278,12 @@ Exceptions:
 
 The same function serves the website (`views.py` imports it) and the MCP.
 
+`program_estimates` (each edition's own figures) drops a PAES's `budget`
+figure for a year when the same PAES gives a `revised_estimate` for it.
+Defence's PAES print the Budget's figure beside the revised one, which
+doubled Defence (+$60bn in 2025-26) whenever a MYEFO edition's rows were
+summed. The Budget figure remains in its own Budget edition.
+
 ### 5.7 Program identity (`derive_db.build_programs`)
 
 Programs drift: names change case or punctuation, programs move between
@@ -343,12 +352,14 @@ Worked example: "Reducing Australia's greenhouse gas emissions".
 ### 5.8 Measure lineages (`derive_db.build_measure_relations`, `_lineages`)
 
 Each phrase italicised in a write-up (`measure_text_related`) is resolved
-to a measure:
+to a measure, after stripping punctuation carried over from the sentence
+("…titled Inclusion Support Program – supplementary funding."; 13% of
+phrases):
 
 - If the text names the edition just before the title ("the 2023-24 MYEFO
-  measure titled X"), that edition is used: `cited_edition`, 964.
+  measure titled X"), that edition is used: `cited_edition`, 1,313.
 - Otherwise the latest earlier measure with that name is used:
-  `latest_earlier_name_match`, 302.
+  `latest_earlier_name_match`, 337.
 - Phrases that match no measure (often program names) are dropped.
 
 A **lineage** groups measures connected by citations that continue one
@@ -357,12 +368,18 @@ thread. A citation counts when:
 - the names share the same title before " - ", or ≥ 34% of their
   distinctive words; or
 - the citation is specific: the citing measure cites at most two
-  measures, and the cited one is cited by at most three.
+  measures, and the cited one is cited by at most three;
+
+and it isn't to a differently named measure of the same edition (a
+funding offset or sister measure: "Attorney-General's – reprioritisation"
+offsetting four others chained the submarine program to the Central
+Australia plan).
 
 Umbrella measures ("Strengthening Medicare") are cited by dozens of
 unrelated measures; following every citation produced a 211-measure
-blob. All citations remain in `measure_relations` either way. 1,419
-measures are in a lineage, the largest a 28-step Medicare family.
+blob. All citations remain in `measure_relations` either way. 1,673
+measures are in a lineage, the largest the 47-measure state-by-state
+Infrastructure Investment Program.
 
 ### 5.9 Measure kind
 

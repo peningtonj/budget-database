@@ -559,6 +559,12 @@ def build_program_figures(con, seq):
     est_rows = []
     by_pid = defaultdict(list)
     for (pid, ed, fy, et), per_unit in reports.items():
+        # Some PAES (Defence's) print the Budget's figure next to the revised
+        # estimate for the current year. The Budget figure is the Budget
+        # edition's; keeping it here would count that year twice whenever an
+        # edition's rows are summed.
+        if et == "budget" and "MYEFO" in ed and (pid, ed, fy, "revised_estimate") in reports:
+            continue
         amt, metas = _combine_reports({k: (v[0], v[1]) for k, v in per_unit.items()})
         m = metas[0]
         trans = next(v[2] for v in per_unit.values() if v[1] is m)
@@ -627,6 +633,9 @@ def build_measure_relations(con, seq):
     for mid, ed, text, phrase in con.execute(
             "SELECT t.measure_id, t.edition, t.full_measure_text, r.phrase FROM measure_text t "
             "JOIN measure_text_related r ON r.measure_text_id = t.id"):
+        # The phrase is cut from the sentence and can carry its punctuation
+        # ("...measure titled Inclusion Support Program – supplementary funding.").
+        phrase = phrase.strip().rstrip(".,;:").strip()
         cands = [c for c in lookup.get(_canon(phrase).lower(), []) if c[1] != mid or c[0] != ed]
         if not cands:
             continue
@@ -702,7 +711,8 @@ def _lineages(con, keys):
     citation would chain those into one meaningless blob. A citation joins
     a lineage when the two names are related (_same_thread), or when it is
     specific -- the citing measure cites at most two measures and the cited
-    one is cited by at most three."""
+    one is cited by at most three -- and not to another measure of the same
+    edition (an offset or sister measure, not a continuation)."""
     parent = {k: k for k in keys}
 
     def find(k):
@@ -719,6 +729,11 @@ def _lineages(con, keys):
     cites = Counter((a, ae) for a, ae, *_ in links)
     cited = Counter((b, be) for _, _, b, be, *_ in links)
     for a, ae, b, be, na, nb in links:
+        # A citation within the same edition is a funding offset or a sister
+        # measure ("Attorney-General's - reprioritisation" offsetting four
+        # others), not a continuation; it would chain unrelated threads.
+        if ae == be and not _same_thread(na, nb):
+            continue
         if not (_same_thread(na, nb) or (cites[(a, ae)] <= 2 and cited[(b, be)] <= 3)):
             continue
         if (a, ae) in parent and (b, be) in parent:

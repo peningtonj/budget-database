@@ -316,3 +316,14 @@ def test_several_outcomes_on_one_sheet() -> None:
             ["Table 2.4: Budgeted expenses for Outcome 2"], ["y"],
             ["Table 2.4: Budgeted expenses for Outcome 2 (continued)"], ["z"]]
     assert [len(part) for part in _split_outcome_tables(rows)] == [2, 4]
+
+
+
+def test_bare_portfolio_names_take_the_name_in_force() -> None:
+    from normalise_db import portfolio_in_force
+    assert portfolio_in_force("Health", "2021-22 Budget") == "Health"
+    assert portfolio_in_force("Health", "2022-23 October Budget") == "Health and Aged Care"
+    assert portfolio_in_force("Health", "2025-26 Budget") == "Health and Aged Care"
+    assert portfolio_in_force("Health", "2025-26 MYEFO") == "Health, Disability and Ageing"
+    assert portfolio_in_force("Industry", "2022-23 March Budget") == "Industry, Science, Energy and Resources"
+    assert portfolio_in_force("Education", "2024-25 Budget") == "Education"
