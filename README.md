@@ -31,11 +31,19 @@ pipeline/                The data ingestion pipeline (run from the repo root)
   build_measures_db.py     -> measure_impacts, measure_programs
   build_bp2_db.py          -> measure_text (+ components, financials, related)
   build_agency_aliases.py  -> agency_aliases (formal <-> short agency names)
+  dedupe_measure_impacts.py  drops measure rows restating another agency's figures
+  normalise_db.py          -> display-ready portfolio/agency/amount_m columns, source_documents
+  derive_db.py             -> programs, program_estimates, program_expense_series,
+                              measure_summary, measure_relations, editions, schema_guide
+  rename_source_files.py   Gives raw source files unique, descriptive names (run once per download)
+  series.py                Which figure to show per fiscal year (also used by the backend)
   build_measure_embeddings.py  -> chroma_measures/ vector index
   measure_id.py            Stable shareable id for a (measure_name, edition) pair
   portfolio_aliases.py     Portfolio-name canonicalisation (also used by the backend)
   export_program_audit.py  Ad-hoc Excel export for manual data-quality review
   patches/                 Per-source-file data-quality fixes applied by build_db
+
+mcp_server/              MCP server over programs.db (for Claude and other MCP clients)
 
 backend/                 Django + DRF read-only JSON API over programs.db
 frontend/                Svelte + Vite single-page app that consumes the API
@@ -97,6 +105,8 @@ python3 pipeline/build_measures_db.py      # measure_impacts, measure_programs
 python3 pipeline/build_bp2_db.py           # measure_text*
 python3 pipeline/build_agency_aliases.py   # agency_aliases
 python3 pipeline/dedupe_measure_impacts.py # drop measure_impacts rows that restate another agency's own figures
+python3 pipeline/normalise_db.py           # display-ready columns, source_documents
+python3 pipeline/derive_db.py              # programs, estimates by round, best-figure series, measure lineages
 backend/.venv/bin/python pipeline/build_measure_embeddings.py   # chroma_measures/
 ```
 
@@ -107,6 +117,39 @@ reads the index with the same `chromadb` version. The embedding model
 
 See `docs/KNOWN_GAPS.md` for what the built data does and doesn't cover
 (Defence's core programs are missing, agency names drift across years, etc.).
+
+### Schema: raw vs display columns
+
+Each build step stores values exactly as the source printed them, in
+`*_raw` columns (`portfolio_raw`, `agency_raw`) and `amount_thousands`
+($'000, the unit the workbooks use). `normalise_db.py` fills the display
+columns beside them: `portfolio` (one spelling per real portfolio),
+`agency` (the agency's full name, from its own Table 1.1 title) and
+`amount_m` ($m). `derive_db.py` builds the tables most questions need --
+see the `schema_guide` table, which marks every column `show` or `raw`.
+
+`source_file` is a bare filename everywhere, joining to `source_documents`.
+Raw files are renamed once after downloading so every name is unique and
+says what it is (year, PBS/PAES, agency):
+
+```sh
+python3 pipeline/rename_source_files.py --apply   # idempotent; manifest in pipeline/source_file_renames.csv
+```
+
+## MCP server
+
+`mcp_server/budget_mcp.py` exposes the data to Claude (or any MCP client):
+programs over time, each budget round's estimates, totals by outcome /
+agency / portfolio / whole of government, measures and their lineages, all
+in $m with source citations. It runs on the backend virtualenv plus
+`mcp[cli]` (`mcp_server/requirements.txt`):
+
+```sh
+backend/.venv/bin/pip install -r mcp_server/requirements.txt
+claude mcp add australian-budget -- "$PWD/backend/.venv/bin/python" "$PWD/mcp_server/budget_mcp.py"
+# or over HTTP, e.g. behind a tunnel for claude.ai:
+MCP_PUBLIC=1 backend/.venv/bin/python mcp_server/budget_mcp.py http   # :8765/mcp
+```
 
 ## Tests
 

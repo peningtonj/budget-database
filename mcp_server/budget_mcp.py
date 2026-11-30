@@ -1,16 +1,24 @@
-"""Prototype MCP server over budget-database.
+"""MCP server over budget-database.
 
-Reuses the Django API views in-process (via RequestFactory) so all the
-stitching / alias / canonicalisation logic stays in one place, reshapes
-their frontend-sized JSON into compact, paged results, and adds a guarded
-read-only SQL escape hatch for ad-hoc questions the endpoints don't cover.
+Reads the tables pipeline/normalise_db.py and pipeline/derive_db.py build:
+display-ready portfolio/agency names, $m amounts, one program_id per real
+program (name variants and portfolio moves combined), each budget round's
+estimates, the best available figure per year, measure lineages and
+source citations -- plus the website API's semantic search, and a guarded
+read-only SQL escape hatch.
+
+Every amount is $m (optionally in real terms). Every result says where its
+figures come from: the source workbook/PDF filename and, for Budget Paper
+text, the page.
 
 Run:  python mcp_server/budget_mcp.py            (stdio, for Claude Code / Desktop)
-      python mcp_server/budget_mcp.py http       (streamable HTTP on :8765/mcp)
+      python mcp_server/budget_mcp.py http       (streamable HTTP on :8765/mcp;
+                                                  MCP_PUBLIC=1 behind a tunnel)
 """
 import difflib
 import json
 import os
+import re
 import sqlite3
 import sys
 import time
@@ -20,7 +28,9 @@ from pathlib import Path
 
 REPO = Path(os.environ.get("BUDGET_REPO", Path(__file__).resolve().parent.parent))
 DB_PATH = REPO / "programs.db"
+SITE_URL = os.environ.get("BUDGET_SITE_URL", "https://budget-frontend-5qqf.onrender.com").rstrip("/")
 sys.path.insert(0, str(REPO / "backend"))
+sys.path.insert(0, str(REPO / "pipeline"))
 os.environ.setdefault("DJANGO_SETTINGS_MODULE", "config.settings")
 
 import django  # noqa: E402
@@ -32,7 +42,9 @@ from mcp.server.mcpserver import MCPServer  # noqa: E402
 from mcp.server.mcpserver.exceptions import ToolError  # noqa: E402
 from mcp.types import ToolAnnotations  # noqa: E402
 
+from deflators import CURRENT_FY, DEFLATOR_INDEX  # noqa: E402
 from measures import views  # noqa: E402
+from series import LATEST_BUDGET_EDITION  # noqa: E402
 
 RO = ToolAnnotations(readOnlyHint=True, openWorldHint=False)
 _rf = RequestFactory()
@@ -40,31 +52,54 @@ _rf = RequestFactory()
 # Hard ceiling on any single tool result, as a backstop to the per-tool
 # shaping below (~10k tokens).
 MAX_CHARS = 40_000
-LATEST_BUDGET_YEAR = views.LATEST_BUDGET_EDITION.split()[0]
+LATEST_BUDGET_YEAR = LATEST_BUDGET_EDITION.split()[0]
 
 SQL_TIMEOUT_S = 5.0
 SQL_MAX_ROWS = 500
 # Only tables holding budget data are readable; django_*/auth_* are not.
 SQL_TABLES = {
-    "program_expenses", "measure_impacts", "measure_programs", "measure_text",
-    "measure_text_component", "measure_text_headline_financial",
-    "measure_text_related", "agency_aliases",
+    "editions", "source_documents", "programs", "program_relations", "program_estimates",
+    "program_expense_series", "program_expenses", "measure_summary", "measure_relations",
+    "measure_impacts", "measure_programs", "measure_text", "measure_text_component",
+    "measure_text_headline_financial", "measure_text_related", "deflators", "schema_guide",
+    "agency_aliases",
 }
+_FY_RE = re.compile(r"^\d{4}-\d{2}$")
 
 
 # --------------------------------------------------------------------------
 # Helpers
 # --------------------------------------------------------------------------
 
-def _call(view, **params):
-    """Call a DRF view in-process; raise ToolError on a 4xx/5xx so the model
-    sees the view's own message instead of a silently-embedded error dict."""
-    params = {k: v for k, v in params.items() if v is not None}
-    resp = view(_rf.get("/", params))
-    if resp.status_code >= 400:
-        detail = resp.data.get("detail", resp.data) if isinstance(resp.data, dict) else resp.data
-        raise ToolError(str(detail))
-    return resp.data
+def _ro_conn():
+    conn = sqlite3.connect(f"file:{DB_PATH}?mode=ro", uri=True, check_same_thread=False)
+    conn.execute("PRAGMA query_only = ON")
+    return conn
+
+
+def _q(sql, args=()):
+    with _ro_conn() as c:
+        c.row_factory = sqlite3.Row
+        return [dict(r) for r in c.execute(sql, args)]
+
+
+def _m(x):
+    """$m for display: 1 decimal place, more for amounts under $10m."""
+    if x is None:
+        return None
+    return round(x, 1) if abs(x) >= 10 else round(x, 3)
+
+
+def _real(amount_m, fy, real_terms):
+    """Nominal $m -> CURRENT_FY dollars when real_terms; None outside the deflator table."""
+    if not real_terms or amount_m is None:
+        return amount_m
+    idx = DEFLATOR_INDEX.get(fy)
+    return amount_m * DEFLATOR_INDEX[CURRENT_FY] / idx if idx else None
+
+
+def _units(real_terms):
+    return (f"$m in {CURRENT_FY} dollars (GDP deflator)" if real_terms else "$m, nominal")
 
 
 def _check_size(data, hint="use a smaller limit or page with offset"):
@@ -75,323 +110,695 @@ def _check_size(data, hint="use a smaller limit or page with offset"):
 
 
 @lru_cache(maxsize=None)
-def _distinct(column):
-    with _ro_conn() as c:
-        return [r[0] for r in c.execute(f"SELECT DISTINCT {column} FROM program_expenses") if r[0]]
+def _distinct(table, column):
+    return [r[column] for r in _q(f"SELECT DISTINCT {column} FROM {table} WHERE {column} IS NOT NULL")]
 
 
-def _did_you_mean(value, column):
-    close = difflib.get_close_matches(value, _distinct(column), n=5, cutoff=0.5)
+def _did_you_mean(value, table, column):
+    vals = _distinct(table, column)
+    close = difflib.get_close_matches(value, vals, n=5, cutoff=0.5)
     if not close:
-        close = [v for v in _distinct(column) if value.lower() in v.lower()][:5]
+        close = [v for v in vals if value.lower() in v.lower()][:5]
     return f" Did you mean: {', '.join(repr(c) for c in close)}?" if close else ""
 
 
-def _not_found(what, value, column, extra=""):
-    raise ToolError(f"No {what} named {value!r}.{_did_you_mean(value, column)}{extra}")
+def _check(value, table, column, what):
+    if value is not None and value not in _distinct(table, column):
+        raise ToolError(f"No {what} named {value!r}.{_did_you_mean(value, table, column)}")
 
 
-def _compact_series(series):
-    """[{fiscal_year, estimate_type, edition, amount_thousands}] ->
-    {fiscal_year: {amount_thousands, estimate_type, edition}}"""
-    return {
-        r["fiscal_year"]: {
-            "amount_thousands": r["amount_thousands"],
-            "estimate_type": r["estimate_type"],
-            "edition": r["edition"],
-        }
-        for r in series
+def _check_edition(e):
+    if e:
+        _check(e, "editions", "edition", "edition")
+
+
+def _fiscal_years(spec):
+    """'2025-26' | '2020-21:2026-27' | ['2024-25', '2025-26'] -> sorted list."""
+    if spec is None:
+        return [LATEST_BUDGET_YEAR]
+    if isinstance(spec, str):
+        if ":" in spec:
+            lo, hi = (s.strip() for s in spec.split(":", 1))
+            if not (_FY_RE.match(lo) and _FY_RE.match(hi)):
+                raise ToolError("fiscal_years range looks like '2020-21:2026-27'")
+            return [f"{y}-{str(y + 1)[2:]}" for y in range(int(lo[:4]), int(hi[:4]) + 1)]
+        spec = [spec]
+    for fy in spec:
+        if not _FY_RE.match(fy):
+            raise ToolError(f"fiscal year {fy!r} should look like '2025-26'")
+    return sorted(set(spec))
+
+
+@lru_cache(maxsize=None)
+def _doc_types():
+    return {r["source_file"]: r["document_type"] for r in _q("SELECT source_file, document_type FROM source_documents")}
+
+
+def _sources(files, pages=None):
+    """Citations: [{source_file, document_type[, page]}] for a set of filenames."""
+    out = []
+    for f in sorted({f for fs in files for f in (fs or "").split(" | ") if f}):
+        c = {"source_file": f, "document_type": _doc_types().get(f)}
+        if pages and f in pages:
+            c["page"] = pages[f]
+        out.append(c)
+    return out
+
+
+def _measure_brief(r):
+    out = {
+        "measure_id": r["measure_id"], "measure_name": r["measure_name"], "edition": r["edition"],
+        "kind": r["measure_kind"], "portfolios": r["portfolios"],
     }
+    if r["has_pbs_figures"]:
+        out.update({
+            "payments_net_m": _m(r["payments_net_m"]),
+            "payments_spend_m": _m(r["payments_spend_m"]),
+            "payments_saving_m": _m(r["payments_saving_m"]),
+            "receipts_net_m": _m(r["receipts_net_m"]),
+            "spending_agencies": r["spending_agencies"],
+            "saving_agencies": r["saving_agencies"],
+            "fiscal_years": f"{r['first_fiscal_year']} to {r['last_fiscal_year']}",
+        })
+    bp2 = {k: _m(r[f"bp2_{k}_m"]) for k in ("payments", "receipts", "capital") if r[f"bp2_{k}_m"] is not None}
+    if bp2:
+        out["bp2_headline_m"] = bp2
+        if r["bp2_has_nfp"]:
+            out["bp2_headline_note"] = "some amounts not for publication (nfp) -- totals are understated"
+    if r["lineage_id"]:
+        out["lineage_id"] = r["lineage_id"]
+    out["url"] = f"{SITE_URL}/?m={r['measure_id']}"
+    return out
 
 
-def _pivot_impacts(impacts):
-    """Long-format impact rows -> {"<agency> (<direction>)": {fy: $'000}}."""
-    out = defaultdict(dict)
-    for i in impacts:
-        key = f"{i['agency']} ({i['direction']})"
-        out[key][i["fiscal_year"]] = out[key].get(i["fiscal_year"], 0) + i["amount_thousands"]
-    return dict(out)
+def _program(program):
+    """program_id, or a name (current or past) that identifies one program."""
+    rows = _q("SELECT * FROM programs WHERE program_id = ?", [program])
+    if rows:
+        return rows[0]
+    rows = _q("SELECT * FROM programs WHERE program_name = ? COLLATE NOCASE "
+              "OR (' | ' || name_variants || ' | ') LIKE ?", [program, f"% | {program} | %"])
+    if len(rows) == 1:
+        return rows[0]
+    if len(rows) > 1:
+        raise ToolError(f"{program!r} names {len(rows)} programs: " + "; ".join(
+            f"{r['program_id']} ({r['program_name']}, {r['portfolio']}, {r['agency']})" for r in rows[:8])
+            + ". Pass the program_id.")
+    raise ToolError(f"No program {program!r}.{_did_you_mean(program, 'programs', 'program_name')} "
+                    "Use find_programs.")
 
 
-def _program_line(p):
-    name = "Departmental" if p["is_departmental"] else (p.get("program_name") or "?")
-    return f"{p['agency']} {p['program_number']} {name} [{p['direction']}]"
-
-
-def _impact_totals(impacts):
-    """Total size (sum of |amounts|, how the site ranks measures) and net by direction."""
-    by_dir = defaultdict(int)
-    for i in impacts:
-        by_dir[i["direction"]] += i["amount_thousands"]
-    return {
-        "total_abs_thousands": sum(abs(i["amount_thousands"]) for i in impacts),
-        "net_thousands": dict(by_dir),
-        "fiscal_years": f"{min(i['fiscal_year'] for i in impacts)} to {max(i['fiscal_year'] for i in impacts)}"
-        if impacts else None,
-    }
+def _latest_rounds():
+    """'2026-27 Budget (published 2026-05)' etc., for the instructions --
+    the model's own sense of "now" comes from its training data."""
+    try:
+        rows = {r["k"]: r for r in _q(
+            "SELECT 'latest' AS k, edition, published FROM editions WHERE is_latest = 1 "
+            "UNION ALL SELECT 'budget', edition, published FROM editions WHERE is_latest_budget = 1 "
+            "UNION ALL SELECT * FROM (SELECT 'myefo', edition, published FROM editions "
+            "WHERE kind = 'MYEFO' ORDER BY seq DESC LIMIT 1)")}
+    except sqlite3.Error:
+        return ""
+    fmt = lambda k: f"{rows[k]['edition']} (published {rows[k]['published']})" if k in rows else "?"  # noqa: E731
+    return (f"Most recent round in this data: {fmt('latest')}. Latest Budget: {fmt('budget')}; latest MYEFO: "
+            f"{fmt('myefo')}. 'Current estimates' means the most recent round's figures; the current budget "
+            f"year is {LATEST_BUDGET_YEAR}. Later rounds may exist but aren't loaded yet.\n\n")
 
 
 # --------------------------------------------------------------------------
-# Server + tools
+# Server
 # --------------------------------------------------------------------------
 
 mcp = MCPServer(
     name="australian-budget",
     instructions=(
-        "Australian federal budget data, 2014-15 to 2026-27: program expenses from "
-        "Portfolio Budget Statements (PBS/PAES) and policy measures from Budget Paper 2. "
-        "All *_thousands amounts are $'000 (nominal). Find a measure with "
-        "search_measures, then get_measure. Find a program with find_programs, then "
-        "get_program. Use run_sql for anything else (call describe_schema first).\n\n"
+        "Australian federal budget data, 2014-15 to 2026-27: program expenses from Portfolio "
+        "Budget Statements (PBS) and Portfolio Additional Estimates Statements (PAES), and "
+        "policy measures from Budget Paper No. 2 and MYEFO Appendix A.\n\n"
+        + _latest_rounds() +
+        "Showing results to people:\n"
+        "- All amounts are $m. Quote them as $m or $bn, never $'000. Pass real_terms=true for "
+        f"{CURRENT_FY} dollars when comparing across many years, and say so.\n"
+        "- Say whether a figure is an actual or a forecast, and which edition it comes from.\n"
+        "- Cite sources: results carry source_file (a workbook or PDF filename) and, for "
+        "Budget Paper text, a page. Measures carry a url to the website's page for them.\n"
+        "- Show display columns (portfolio, agency, amount_m); *_raw columns are the source's own "
+        "spelling, for auditing only. schema_guide marks every column 'show' or 'raw'.\n\n"
+        "Tools:\n"
+        "- Programs: find_programs -> get_program (historic actuals, then the most recent round's "
+        "estimates, plus funding history from measures) and get_program_estimate_history (each "
+        "budget round's figures vs the actuals). A program_id already combines a program's name "
+        "variants and portfolio moves.\n"
+        "- Totals: summarise_expenses by outcome, agency, portfolio or whole of government, "
+        "for any fiscal years: best-available figures (actuals, else latest estimates), the most "
+        "recent round's view (basis='latest'), or any one edition's.\n"
+        "- Measures: list_measures (filter/rank by size, spend vs saving, kind such as extension, "
+        "edition, portfolio, agency), search_measures (by topic), get_measure (write-up, agency "
+        "breakdown, programs, related measures), get_measure_lineage (the chain of measures that "
+        "extended or topped up a program).\n"
+        "- run_sql for anything else (call describe_schema first).\n\n"
         "Coverage notes:\n"
-        "- Measure dollars come from two places. measure_impacts ($'000) is each agency's "
-        "PBS Table 1.2, de-duplicated so each agency's money counts once. BP2 headline "
-        "financials (get_measure's bp2_headline_financials_million, $m) cover every measure "
-        "in the Budget Paper, including ones with no measure_impacts rows. Defence's "
-        "measures table is absent from its Excel files for 2024-25 Budget, 2025-26 Budget "
-        "and 2023-24 to 2025-26 MYEFO, so use BP2 headline financials for Defence there.\n"
-        "- Defence program expenses are operating expenses only; most capability "
-        "acquisition is capital and appears gradually as depreciation.\n"
+        "- Measure dollars come from two places. PBS Table 1.2 (agency figures: measure_impacts, "
+        "payments_*) covers 2017-18 onward and only agencies whose tables were published as data, "
+        "de-duplicated so each agency's money counts once. Budget Paper headline totals (bp2_*) "
+        "cover every measure from 2014-15 and exclude 'not for publication' amounts. Defence's "
+        "measures table is absent from its Excel files for 2024-25 Budget, 2025-26 Budget and "
+        "2023-24 to 2025-26 MYEFO, so use Budget Paper figures for Defence there.\n"
+        "- Program totals are program expenses (operating), not general government total "
+        "expenses. Defence's are operating expenses only; most capability acquisition is capital.\n"
         "- '2022-23 MYEFO' is only the February 2023 PAES: there was no MYEFO that year "
-        "(October 2022 Budget), so no BP2 measure text, and the PAES covered only 27 "
-        "agencies with additional estimates. Treat it as sparse, not as a full edition.\n"
-        "- Portfolios were renamed/merged in 2022 and 2025 (e.g. NDIS: Social Services -> "
-        "Health -> HD&A; DESE split into Education and Employment). Programs keep their "
-        "names, so compare programs, and pass every portfolio a program has lived in "
-        "(find_programs lists them) to get_program for a continuous series. Agency and "
-        "portfolio totals are not comparable across those boundaries."
+        "(October 2022 Budget), so no Budget Paper text, and the PAES covered only 27 agencies.\n"
+        "- Portfolios were renamed/merged in 2022 and 2025; totals by agency or portfolio use the "
+        "names in force that year, so aren't comparable across those boundaries. Compare programs."
     ),
 )
 
 
-@mcp.tool(annotations=RO)
-def search_measures(query: str, mode: str = "topic", limit: int = 10) -> list:
-    """Search budget measures. mode='topic' is semantic (finds 'Early Childhood
-    Education and Care' for 'child care'); mode='text' is exact substring over
-    BP2 write-ups. Returns measure_name + edition to pass to get_measure."""
-    if mode not in ("topic", "text"):
-        raise ToolError("mode must be 'topic' or 'text'")
-    limit = max(1, min(limit, 50))
-    view = views.measure_topic_search if mode == "topic" else views.measure_text_search
-    res = _call(view, q=query, n=limit)[:limit]
-    keep = ("measure_id", "measure_name", "edition", "portfolios", "has_financial_data", "score", "snippet")
-    out = [{k: r[k] for k in keep if k in r} for r in res]
-    for r in out:
-        if isinstance(r.get("score"), float):
-            r["score"] = round(r["score"], 3)
-        if r.get("snippet"):
-            r["snippet"] = r["snippet"][:240]
-    return _check_size(out)
-
+# --------------------------------------------------------------------------
+# Programs
+# --------------------------------------------------------------------------
 
 @mcp.tool(annotations=RO)
-def get_measure(measure_name: str, edition: str, include_programs: bool = True) -> dict:
-    """One measure in full: the BP2 write-up (text, bullet components, related
-    measures, headline financials in $m) and the PBS Table 1.2 financial impact
-    by agency and fiscal year ($'000), plus the programs it touched."""
-    out = {"measure_name": measure_name, "edition": edition}
-    found = False
-
-    try:
-        t = _call(views.measure_text, name=measure_name, edition=edition)
-        found = True
-        out["measure_id"] = t.get("measure_id")
-        out["portfolio"] = t.get("portfolio")
-        out["source"] = f"{edition} BP2, p.{t.get('source_page')} ({t.get('document_section')})"
-        out["text"] = t.get("full_measure_text")
-        out["components"] = [
-            ("  - " if c["level"] == 2 else "• ") + c["text"] for c in t.get("components") or []
-        ]
-        out["related_measures"] = t.get("related_measures") or []
-        out["bp2_headline_financials_million"] = t.get("headline_financials") or []
-    except ToolError:
-        out["text"] = None  # PBS-only measure; no BP2 write-up
-
-    try:
-        d = _call(views.measure_detail, name=measure_name, edition=edition)
-        found = True
-        out["measure_id"] = d.get("measure_id") or out.get("measure_id")
-        out["impact_summary"] = _impact_totals(d["impacts"])
-        out["impacts_thousands"] = _pivot_impacts(d["impacts"])
-        if include_programs:
-            lines = list(dict.fromkeys(_program_line(p) for p in d["programs"]))
-            out["programs_touched"] = lines[:60]
-            if len(lines) > 60:
-                out["programs_touched_note"] = f"showing 60 of {len(lines)}"
-    except ToolError:
-        out["impacts_thousands"] = None  # BP2-only edition; no PBS Table 1.2 data
-
-    if not found:
-        raise ToolError(
-            f"No measure {measure_name!r} in edition {edition!r}. Names and editions must "
-            "match exactly (e.g. '2025-26 Budget', '2024-25 MYEFO'); use search_measures to find them."
-        )
-    return _check_size(out)
-
-
-@mcp.tool(annotations=RO)
-def find_programs(query: str, portfolio: str | None = None, limit: int = 25) -> list:
-    """Find programs by (partial) name. Returns program_name + portfolio to pass
-    to get_program, with each portfolio's agency and first/last budget year.
-    A program listed under several portfolios usually moved (machinery-of-
-    government change, e.g. NDIS: Social Services -> Health -> HD&A); pass all
-    of them to get_program to get one continuous series."""
-    sql = (
-        "SELECT program_name, portfolio, group_concat(DISTINCT agency), MIN(budget_year), MAX(budget_year) "
-        "FROM program_expenses WHERE program_name LIKE ? "
-        + ("AND portfolio = ? " if portfolio else "")
-        + "GROUP BY program_name, portfolio ORDER BY program_name, MIN(budget_year) LIMIT ?"
-    )
-    args = [f"%{query}%"] + ([portfolio] if portfolio else []) + [max(1, min(limit, 100))]
-    with _ro_conn() as c:
-        rows = c.execute(sql, args).fetchall()
-    if not rows and portfolio and portfolio not in _distinct("portfolio"):
-        _not_found("portfolio", portfolio, "portfolio")
+def find_programs(query: str, portfolio: str | None = None, agency: str | None = None, limit: int = 25) -> list:
+    """Find programs by (partial) name -- current or any past name. Returns
+    program_id for get_program / get_program_estimate_history, with the
+    names, portfolios and years it covers and its latest-year figure. A
+    program that was renamed or moved portfolio is already one row."""
+    _check(portfolio, "program_expense_series", "portfolio", "portfolio")
+    args = [f"%{query}%", f"%{query}%"]
+    where = "(p.program_name LIKE ? OR p.name_variants LIKE ?)"
+    if portfolio:
+        where += " AND (' | ' || p.portfolios || ' | ') LIKE ?"
+        args.append(f"% | {portfolio} | %")
+    if agency:
+        where += " AND EXISTS (SELECT 1 FROM program_expense_series s WHERE s.program_id = p.program_id " \
+                 "AND s.agency LIKE ?)"
+        args.append(f"%{agency}%")
+    rows = _q(f"""SELECT p.*, (SELECT amount_m FROM program_expense_series s
+                               WHERE s.program_id = p.program_id AND s.fiscal_year = ?) AS latest_m
+                  FROM programs p WHERE {where}
+                  ORDER BY p.last_fiscal_year DESC, p.program_name LIMIT ?""",
+              [LATEST_BUDGET_YEAR] + args + [max(1, min(limit, 100))])
     if not rows:
         raise ToolError(f"No program name contains {query!r}. Try a shorter or different keyword.")
-    return [
-        {"program_name": n, "portfolio": p, "agencies": a, "budget_years": f"{lo} to {hi}"}
-        for n, p, a, lo, hi in rows
-    ]
-
-
-def _multi_portfolio_series(program_name, portfolios):
-    """One stitched series for a program that moved between portfolios.
-
-    Around a move both portfolios can report the same year in the same
-    edition (2025-26 MYEFO: DSS's PAES restates NDIS's 2024-25 actual and
-    shows zeros after; Health's restates 2024-25 and carries the forward
-    years), so per (fiscal year, estimate type, edition) this keeps the
-    portfolio with the larger figure instead of summing them."""
-    from measures.models import ProgramExpense
-
-    raw = set()
-    for p in portfolios:
-        raw |= views._portfolio_history(p)
-    by_key = defaultdict(lambda: defaultdict(int))
-    for r in ProgramExpense.objects.filter(program_name=program_name, portfolio__in=raw).values(
-            "portfolio", "fiscal_year", "estimate_type", "edition", "amount_thousands"):
-        key = (r["fiscal_year"], r["estimate_type"], r["edition"])
-        by_key[key][views._canon_portfolio(r["portfolio"])] += r["amount_thousands"]
-    rows = [
-        {"fiscal_year": fy, "estimate_type": et, "edition": ed,
-         "amount_thousands": max(per_p.values(), key=abs)}
-        for (fy, et, ed), per_p in sorted(by_key.items(), key=lambda kv: kv[0][2])
-    ]
-    contributing = sorted({p for per_p in by_key.values() for p in per_p})
-    return views._stitch_series(rows), contributing
+    out = []
+    for r in rows:
+        e = {"program_id": r["program_id"], "program_name": r["program_name"], "portfolio": r["portfolio"],
+             "agency": r["agency"], "fiscal_years": f"{r['first_fiscal_year']} to {r['last_fiscal_year']}",
+             f"{LATEST_BUDGET_YEAR}_m": _m(r["latest_m"])}
+        if r["combined_from"] != "single":
+            e["combined_from"] = r["combined_from"]
+            e["name_variants"] = r["name_variants"]
+            e["portfolios"] = r["portfolios"]
+        out.append(e)
+    return _check_size(out)
 
 
 @mcp.tool(annotations=RO)
 def get_program(
-    program_name: str,
-    portfolio: str | list[str],
+    program: str,
+    real_terms: bool = False,
     include_measures: bool = True,
-    measures_offset: int = 0,
-    measures_limit: int = 15,
+    measures_limit: int = 20,
 ) -> dict:
-    """A program's expenses by fiscal year ($'000; actuals where available,
-    else the latest estimate) and the policy measures that touched it, largest
-    first. Measures are paged: pass measures_offset to see more.
+    """One program (program_id from find_programs, or its name):
 
-    portfolio may be a list when the program moved portfolios (see
-    find_programs): e.g. ["Social Services", "Health", "HD&A"] for NDIS gives
-    one continuous series instead of one that stops at the move."""
-    portfolios = [portfolio] if isinstance(portfolio, str) else list(dict.fromkeys(portfolio))
-    if not portfolios:
-        raise ToolError("portfolio is required (a name, or a list of names)")
-    for p in portfolios:
-        if not (views._portfolio_history(p) & set(_distinct("portfolio"))):
-            _not_found("portfolio", p, "portfolio")
-
-    if len(portfolios) == 1:
-        try:
-            prof = _call(views.program_profile, program_name=program_name, portfolio=portfolios[0])
-        except ToolError:
-            _not_found("program", program_name, "program_name", " Use find_programs to look it up.")
-        series, contributing = prof["series"], portfolios
-        outcome = f"{prof.get('outcome_number')}: {prof.get('outcome_description')}"
-    else:
-        series, contributing = _multi_portfolio_series(program_name, portfolios)
-        if not series:
-            _not_found("program", program_name, "program_name", " Use find_programs to look it up.")
-        outcome = None
-
+    - actuals: each past year's reported outcome, and the edition (and
+      workbook) that reported it.
+    - latest_estimates: the most recent round's figures for the years
+      after the last actual -- the current year (revised estimate or
+      budget) and forward estimates.
+    - years_without_actual_or_latest_estimate: years only an older round
+      covered (e.g. a program that has ended), with that round's figure.
+    - funding_history: policy measures that touched the program,
+      chronological, grouped into lineages (a measure plus the extensions
+      and top-ups that cite it -- including earlier ones from before
+      agency-level data, found through the Budget Paper's own citations).
+    - related_programs: curated predecessors/successors.
+    - name_variants/portfolios: what was combined into this program."""
+    p = _program(program)
+    pid = p["program_id"]
+    series = _q("SELECT * FROM program_expense_series WHERE program_id = ? ORDER BY fiscal_year", [pid])
+    latest = _q("""SELECT e.*, d.is_latest, d.published FROM program_estimates e JOIN editions d USING (edition)
+                   WHERE e.program_id = ? AND e.edition_seq =
+                     (SELECT max(edition_seq) FROM program_estimates WHERE program_id = ?)
+                   ORDER BY fiscal_year""", [pid, pid])
     out = {
-        "program_name": program_name,
-        "portfolio": contributing[0] if len(contributing) == 1 else contributing,
-        "expenses_by_fiscal_year_thousands": _compact_series(series),
+        "program_id": pid, "program_name": p["program_name"], "portfolio": p["portfolio"],
+        "agency": p["agency"], "outcome": f"{p['outcome_number']}: {p['outcome_description']}",
+        "units": _units(real_terms),
     }
-    if outcome:
-        out["outcome"] = outcome
+    if p["combined_from"] != "single":
+        out["combined_from"] = {"why": p["combined_from"], "name_variants": p["name_variants"],
+                                "portfolios": p["portfolios"]}
+    actuals = [r for r in series if r["is_actual"]]
+    out["actuals"] = {
+        r["fiscal_year"]: {"amount_m": _m(_real(r["amount_m"], r["fiscal_year"], real_terms)),
+                           "reported_in": r["edition"]}
+        for r in actuals}
+    last_actual = max((r["fiscal_year"] for r in actuals), default="")
+    forward = [r for r in latest if r["fiscal_year"] > last_actual
+               and r["estimate_type"] in ("revised_estimate", "budget", "forward_estimate")]
+    if latest:
+        out["latest_estimates"] = {
+            "edition": latest[0]["edition"],
+            "published": latest[0]["published"],
+            "is_most_recent_round": bool(latest[0]["is_latest"]),
+            "amount_m_by_fiscal_year": {
+                r["fiscal_year"]: _m(_real(r["amount_m"], r["fiscal_year"], real_terms)) for r in forward},
+        }
+        if not latest[0]["is_latest"]:
+            out["latest_estimates"]["note"] = ("this program isn't in the most recent round -- it may have "
+                                               "ended, or been renamed beyond what was combined")
+    covered = {r["fiscal_year"] for r in actuals} | {r["fiscal_year"] for r in forward}
+    gaps = {r["fiscal_year"]: {"amount_m": _m(_real(r["amount_m"], r["fiscal_year"], real_terms)),
+                               "basis": r["estimate_type"], "edition": r["edition"]}
+            for r in series if r["fiscal_year"] not in covered}
+    if gaps:
+        out["years_without_actual_or_latest_estimate"] = gaps
+    rel = _q("""SELECT r.relation, r.note, p.program_id, p.program_name, p.portfolio,
+                       p.first_fiscal_year, p.last_fiscal_year
+                FROM program_relations r JOIN programs p ON p.program_id = r.related_program_id
+                WHERE r.program_id = ?""", [pid])
+    if rel:
+        out["related_programs"] = rel
 
     if include_measures:
-        ms, seen_ids = [], set()
-        for p in portfolios:
-            try:
-                for m in _call(views.measures_by_program, program_name=program_name, portfolio=p)["measures"]:
-                    if (m["measure_id"], m["edition"]) not in seen_ids:
-                        seen_ids.add((m["measure_id"], m["edition"]))
-                        ms.append(m)
-            except ToolError:
-                pass
-        summarised = [
-            {
-                "measure_name": m["measure_name"],
-                "edition": m["edition"],
-                "measure_id": m["measure_id"],
-                **_impact_totals(m["impacts"]),
-            }
-            for m in ms
-        ]
-        summarised.sort(key=lambda m: m["total_abs_thousands"], reverse=True)
-        limit = max(1, min(measures_limit, 50))
-        page = summarised[measures_offset:measures_offset + limit]
-        out["measures"] = page
-        out["measures_page"] = {
-            "offset": measures_offset,
-            "returned": len(page),
-            "total": len(summarised),
-            "next_offset": measures_offset + limit if measures_offset + limit < len(summarised) else None,
-            "note": "impact totals are across ALL agencies a measure touched; use get_measure for the breakdown",
-        }
+        direct = _q("""SELECT s.*, group_concat(DISTINCT m.agency) AS via
+                       FROM measure_programs m JOIN measure_summary s
+                         ON s.measure_id = m.measure_id AND s.edition = m.edition
+                       WHERE m.program_id = ? GROUP BY s.measure_id, s.edition""", [pid])
+        lineages = {d["lineage_id"] for d in direct if d["lineage_id"]}
+        linked = _q(f"""SELECT * FROM measure_summary WHERE lineage_id IN ({','.join('?' * len(lineages))})""",
+                    sorted(lineages)) if lineages else []
+        direct_keys = {(d["measure_id"], d["edition"]) for d in direct}
+        allm = {(r["measure_id"], r["edition"]): r for r in linked}
+        allm.update({(d["measure_id"], d["edition"]): d for d in direct})
+        groups = defaultdict(list)
+        for k, r in allm.items():
+            groups[r["lineage_id"] or f"single:{k[0]}@{k[1]}"].append(r)
+        ordered = sorted(groups.values(), key=lambda g: min(r["edition_seq"] for r in g))
+        limit = max(1, min(measures_limit, 60))
+        history, shown = [], 0
+        for g in ordered:
+            g.sort(key=lambda r: r["edition_seq"])
+            entries = []
+            for r in g:
+                b = _measure_brief(r)
+                b["touches_this_program"] = (r["measure_id"], r["edition"]) in direct_keys
+                entries.append(b)
+            history.append(entries if len(entries) > 1 else entries[0])
+            shown += len(entries)
+            if shown >= limit:
+                break
+        out["funding_history"] = history
+        out["funding_history_note"] = (
+            f"{len(allm)} measures in {len(groups)} groups"
+            + (f"; showing the first {shown} -- raise measures_limit for more" if shown < len(allm) else "")
+            + ". A list is one lineage (each cites the one before); touches_this_program=false means an "
+              "earlier/later step of the lineage without agency-level program data. Totals are for the whole "
+              "measure, all agencies.")
+    out["sources"] = _sources(r["source_file"] for r in series + latest)
+    return _check_size(out, "set include_measures=false or a smaller measures_limit")
+
+
+@mcp.tool(annotations=RO)
+def get_program_estimate_history(
+    program: str,
+    from_budget_year: str | None = None,
+    fiscal_years: str | None = None,
+    include_myefo: bool = True,
+    real_terms: bool = False,
+) -> dict:
+    """How a program's estimates moved round by round: for each edition
+    (Budget and MYEFO), what it said for each fiscal year, next to the
+    actual once reported. Use it for "how have the estimates changed" and
+    "how accurate were the forecasts". from_budget_year (e.g. '2021-22')
+    and fiscal_years ('2023-24:2029-30') trim the table."""
+    p = _program(program)
+    pid = p["program_id"]
+    fys = set(_fiscal_years(fiscal_years)) if fiscal_years else None
+    rows = _q("""SELECT e.edition, e.edition_seq, e.fiscal_year, e.estimate_type, e.amount_m, e.source_file
+                 FROM program_estimates e JOIN editions d ON d.edition = e.edition
+                 WHERE e.program_id = ? AND d.budget_year >= ? AND (? OR d.kind = 'Budget')
+                 ORDER BY e.edition_seq, e.fiscal_year""",
+              [pid, from_budget_year or "0000", int(include_myefo)])
+    if not rows:
+        raise ToolError("No estimates in that range.")
+    rounds = defaultdict(dict)
+    for r in rows:
+        if fys and r["fiscal_year"] not in fys:
+            continue
+        label = {"estimated_actual": "actual", "revised_estimate": "revised"}.get(r["estimate_type"], "")
+        v = _m(_real(r["amount_m"], r["fiscal_year"], real_terms))
+        rounds[r["edition"]][r["fiscal_year"]] = f"{v} ({label})" if label else v
+    actuals = _q("SELECT fiscal_year, amount_m, edition FROM program_expense_series "
+                 "WHERE program_id = ? AND is_actual = 1 ORDER BY fiscal_year", [pid])
+    return _check_size({
+        "program_id": pid, "program_name": p["program_name"], "units": _units(real_terms),
+        "estimates_by_round": dict(rounds),
+        "actuals": {a["fiscal_year"]: {"amount_m": _m(_real(a["amount_m"], a["fiscal_year"], real_terms)),
+                                       "edition": a["edition"]}
+                    for a in actuals if not fys or a["fiscal_year"] in fys},
+        "note": "each round lists the years it reported; '(actual)' = that round's reported outcome for a "
+                "finished year, '(revised)' = a mid-year revised estimate, plain numbers are budget/forward "
+                "estimates. Rounds appear in publication order.",
+        "sources": _sources(r["source_file"] for r in rows),
+    }, "pass from_budget_year or fiscal_years, or include_myefo=false")
+
+
+@mcp.tool(annotations=RO)
+def summarise_expenses(
+    group_by: str = "portfolio",
+    fiscal_years: str | list[str] | None = None,
+    portfolio: str | None = None,
+    agency: str | None = None,
+    outcome_number: int | None = None,
+    basis: str = "best",
+    real_terms: bool = False,
+    limit: int = 40,
+) -> dict:
+    """Total program expenses ($m) grouped by 'whole_of_government',
+    'portfolio', 'agency', 'outcome' or 'program', for one or more fiscal
+    years ('2025-26', '2020-21:2026-27', or a list; default the latest
+    budget year). Filter with portfolio / agency (substring) /
+    outcome_number to drill down: portfolio -> its agencies -> an agency's
+    outcomes -> an outcome's programs.
+
+    basis='best' uses each program's best available figure per year
+    (actual where reported, else the latest estimate). basis='latest' uses
+    the most recent round's own figures; basis='<edition>' (e.g. '2025-26
+    MYEFO') any one round's -- that round's picture of the budget and
+    forward years. Groups use the portfolio,
+    agency and outcome in force for each year."""
+    levels = {"whole_of_government": None, "portfolio": "portfolio", "agency": "agency",
+              "outcome": "outcome_number", "program": "program_id"}
+    if group_by not in levels:
+        raise ToolError(f"group_by must be one of {', '.join(levels)}")
+    fys = _fiscal_years(fiscal_years)
+    if basis == "latest":
+        basis = _q("SELECT edition FROM editions WHERE is_latest = 1")[0]["edition"]
+    if basis == "best":
+        table, where, args = "program_expense_series", [], []
+    else:
+        _check_edition(basis)
+        table, where, args = "program_estimates", ["edition = ?"], [basis]
+    _check(portfolio, table, "portfolio", "portfolio")
+    where.append(f"fiscal_year IN ({','.join('?' * len(fys))})")
+    args += fys
+    if portfolio:
+        where.append("portfolio = ?")
+        args.append(portfolio)
+    if agency:
+        where.append("agency LIKE ?")
+        args.append(f"%{agency}%")
+    if outcome_number is not None:
+        where.append("outcome_number = ?")
+        args.append(outcome_number)
+    key = levels[group_by]
+    sel = {"portfolio": "portfolio", "agency": "agency, portfolio",
+           "outcome_number": "agency, outcome_number, max(outcome_description) AS outcome_description",
+           "program_id": "program_id, max(program_name) AS program_name, agency"}.get(key, "'all' AS g")
+    grp = {"portfolio": "portfolio", "agency": "agency, portfolio", "outcome_number": "agency, outcome_number",
+           "program_id": "program_id, agency"}.get(key, "g")
+    actual_col = "sum(is_actual)" if basis == "best" else "sum(estimate_type = 'estimated_actual')"
+    rows = _q(f"""SELECT {sel}, fiscal_year, sum(amount_m) AS m, {actual_col} AS n_actual, count(*) AS n,
+                         group_concat(DISTINCT source_file) AS files
+                  FROM {table} WHERE {' AND '.join(where)} GROUP BY {grp}, fiscal_year""", args)
+    if not rows:
+        raise ToolError("Nothing matches. Check the filters (portfolio names change over time -- try "
+                        "group_by='portfolio' for that year) and the fiscal years.")
+    groups = defaultdict(dict)
+    basis_by_fy = defaultdict(lambda: [0, 0])
+    for r in rows:
+        if key == "portfolio":
+            label = r["portfolio"]
+        elif key == "agency":
+            label = f"{r['agency']} ({r['portfolio']})"
+        elif key == "outcome_number":
+            label = f"{r['agency']} -- Outcome {r['outcome_number']}: {r['outcome_description']}"
+        elif key == "program_id":
+            label = f"{r['program_name']} [{r['program_id']}] ({r['agency']})"
+        else:
+            label = "Whole of government (program expenses)"
+        groups[label][r["fiscal_year"]] = _m(_real(r["m"], r["fiscal_year"], real_terms))
+        basis_by_fy[r["fiscal_year"]][0] += r["n_actual"]
+        basis_by_fy[r["fiscal_year"]][1] += r["n"]
+    order = sorted(groups, key=lambda g: -abs(groups[g].get(fys[-1]) or 0))
+    limit = max(1, min(limit, 100))
+    out = {
+        "group_by": group_by, "basis": basis, "units": _units(real_terms),
+        "totals_m": {fy: (_m(sum(g.get(fy) or 0 for g in groups.values()))
+                          if any(fy in g for g in groups.values()) else None) for fy in fys},
+        "groups": {g: groups[g] for g in order[:limit]},
+        "basis_by_fiscal_year": {fy: ("actual" if a == n else "estimate" if a == 0 else f"{a}/{n} programs actual")
+                                 for fy, (a, n) in sorted(basis_by_fy.items())},
+    }
+    if len(order) > limit:
+        out["note"] = f"showing the largest {limit} of {len(order)} groups; totals include all"
+    if group_by in ("whole_of_government", "portfolio"):
+        out["caution"] = ("summed program expenses include accounting adjustments (e.g. revaluations of "
+                          "liability provisions) and payments between Commonwealth entities, so they don't "
+                          "match the Budget's headline total expenses")
+    out["sources_count"] = len({f for r in rows for f in (r["files"] or "").split(",")})
+    out["sources_note"] = "drill down (filters) or use get_program for workbook-level citations"
+    return _check_size(out, "fewer fiscal years, a filter, or a smaller limit")
+
+
+# --------------------------------------------------------------------------
+# Measures
+# --------------------------------------------------------------------------
+
+_KINDS = ("extension", "additional_funding", "saving", "deferral", "reversal", "new_or_other")
+
+
+@mcp.tool(annotations=RO)
+def list_measures(
+    edition: str | None = None,
+    portfolio: str | None = None,
+    agency: str | None = None,
+    program: str | None = None,
+    kind: str = "any",
+    measure_kind: str | None = None,
+    min_size_m: float = 0,
+    sort: str = "size",
+    limit: int = 20,
+    offset: int = 0,
+) -> dict:
+    """Filter and rank measures using their agency-level figures ($m, PBS
+    Table 1.2), or Budget Paper headline totals for measures without those.
+
+    kind (by money): 'any'; 'spend' (net payments up); 'saving' (net
+    payments down); 'mixed' (some agencies' payments go up and others' go
+    down -- funding something partly by saving elsewhere); 'receipt'
+    (changes revenue).
+    measure_kind (by wording): extension | additional_funding | saving |
+    deferral | reversal | new_or_other.
+    program: a program_id or name -- measures that touched it.
+    sort: 'size' (largest gross effect), 'spend', 'saving', 'net',
+    'receipts', 'newest'. min_size_m applies to the side kind selects."""
+    kinds = {
+        "any": "1", "spend": "payments_net_m > 0", "saving": "payments_net_m < 0",
+        "mixed": "payments_spend_m > 0 AND payments_saving_m < 0", "receipt": "receipts_net_m != 0",
+    }
+    size = ("max(abs(coalesce(payments_spend_m,0)) + abs(coalesce(payments_saving_m,0)) "
+            "+ abs(coalesce(receipts_net_m,0)), abs(coalesce(bp2_payments_m,0)) + abs(coalesce(bp2_receipts_m,0)))")
+    sorts = {
+        "size": size, "spend": "coalesce(payments_spend_m, 0)", "saving": "-coalesce(payments_saving_m, 0)",
+        "net": "abs(coalesce(payments_net_m, bp2_payments_m, 0))",
+        "receipts": "abs(coalesce(receipts_net_m, bp2_receipts_m, 0))", "newest": "edition_seq",
+    }
+    if kind not in kinds:
+        raise ToolError(f"kind must be one of {', '.join(kinds)}")
+    if measure_kind and measure_kind not in _KINDS:
+        raise ToolError(f"measure_kind must be one of {', '.join(_KINDS)}")
+    if sort not in sorts:
+        raise ToolError(f"sort must be one of {', '.join(sorts)}")
+    _check_edition(edition)
+    where, args = [kinds[kind]], []
+    if kind not in ("any", "receipt"):
+        where.append("has_pbs_figures = 1")
+    if measure_kind:
+        where.append("measure_kind = ?")
+        args.append(measure_kind)
+    if edition:
+        where.append("edition = ?")
+        args.append(edition)
+    if portfolio:
+        where.append("(' | ' || portfolios || ' | ') LIKE ?")
+        args.append(f"% | {portfolio} | %")
+    if agency:
+        where.append("EXISTS (SELECT 1 FROM measure_impacts i WHERE i.measure_id = s.measure_id "
+                     "AND i.edition = s.edition AND i.agency LIKE ?)")
+        args.append(f"%{agency}%")
+    if program:
+        where.append("EXISTS (SELECT 1 FROM measure_programs m WHERE m.measure_id = s.measure_id "
+                     "AND m.edition = s.edition AND m.program_id = ?)")
+        args.append(_program(program)["program_id"])
+    if min_size_m:
+        where.append({
+            "spend": "payments_spend_m >= ?", "saving": "-payments_saving_m >= ?",
+            "mixed": "min(payments_spend_m, -payments_saving_m) >= ?", "receipt": "abs(receipts_net_m) >= ?",
+        }.get(kind, f"{size} >= ?"))
+        args.append(min_size_m)
+    limit = max(1, min(limit, 50))
+    rows = _q(f"SELECT * FROM measure_summary s WHERE {' AND '.join(where)} "
+              f"ORDER BY {sorts[sort]} DESC, edition_seq DESC LIMIT ? OFFSET ?", args + [limit + 1, offset])
+    more = len(rows) > limit
+    rows = rows[:limit]
+    if not rows and offset == 0:
+        raise ToolError("No measures match. Loosen the filters (min_size_m, kind, agency spelling).")
+    return _check_size({
+        "measures": [_measure_brief(r) for r in rows],
+        "next_offset": offset + limit if more else None,
+        "note": "payments_* are agency-level PBS figures summed over the measure's years; bp2_headline_m is "
+                "the Budget Paper's own table. kind is keyword-based. get_measure has the breakdown and sources.",
+    })
+
+
+@mcp.tool(annotations=RO)
+def search_measures(query: str, mode: str = "topic", edition: str | None = None, limit: int = 10) -> list:
+    """Search budget measures. mode='topic' is semantic (finds 'Early Childhood
+    Education and Care' for 'child care'); mode='text' is exact substring over
+    the Budget Paper write-ups. Returns measure_id for get_measure, with each
+    measure's $m totals."""
+    if mode not in ("topic", "text"):
+        raise ToolError("mode must be 'topic' or 'text'")
+    _check_edition(edition)
+    limit = max(1, min(limit, 50))
+    view = views.measure_topic_search if mode == "topic" else views.measure_text_search
+    resp = view(_rf.get("/", {"q": query, "n": 100 if edition else limit}))
+    if resp.status_code >= 400:
+        raise ToolError(str(resp.data.get("detail", resp.data)))
+    hits = [r for r in resp.data if not edition or r["edition"] == edition][:limit]
+    summary = {(r["measure_id"], r["edition"]): r for r in _q(
+        f"SELECT * FROM measure_summary WHERE measure_id IN ({','.join('?' * len(hits))})",
+        [h["measure_id"] for h in hits])} if hits else {}
+    out = []
+    for h in hits:
+        s = summary.get((h["measure_id"], h["edition"]))
+        r = _measure_brief(s) if s else {k: h[k] for k in ("measure_id", "measure_name", "edition")}
+        if isinstance(h.get("score"), float):
+            r["score"] = round(h["score"], 3)
+        if h.get("snippet"):
+            r["snippet"] = h["snippet"][:240]
+        out.append(r)
+    return _check_size(out)
+
+
+def _summary_row(measure_id, edition):
+    rows = _q("SELECT * FROM measure_summary WHERE measure_id = ?" + (" AND edition = ?" if edition else ""),
+              [measure_id] + ([edition] if edition else []))
+    if not rows:
+        raise ToolError(f"No measure with measure_id {measure_id!r}"
+                        + (f" in {edition!r}" if edition else "") + ". Use list_measures or search_measures.")
+    if len(rows) > 1:
+        raise ToolError(f"measure_id {measure_id!r} appears in several editions "
+                        f"({', '.join(r['edition'] for r in rows)}); pass edition.")
+    return rows[0]
+
+
+@mcp.tool(annotations=RO)
+def get_measure(measure_id: str, edition: str | None = None, include_programs: bool = True) -> dict:
+    """One measure in full: the Budget Paper write-up (text, bullet points,
+    headline table in $m, page), each agency's payments/receipts by fiscal
+    year ($m, PBS Table 1.2), the programs it touched (with program_id),
+    the measures it builds on / that build on it, and the source documents
+    for every figure."""
+    s = _summary_row(measure_id, edition)
+    out = _measure_brief(s)
+    pages = {}
+
+    text = _q("SELECT * FROM measure_text WHERE measure_id = ? AND edition = ?", [measure_id, s["edition"]])
+    if text:
+        t = text[0]
+        pages[t["source_file"]] = t["source_page"]
+        out["text"] = t["full_measure_text"].replace("|||", "\n")
+        out["components"] = [("  - " if c["level"] == 2 else "• ") + c["text"] for c in _q(
+            "SELECT level, text FROM measure_text_component WHERE measure_text_id = ? ORDER BY ordinal", [t["id"]])]
+        fin = defaultdict(dict)
+        for f in _q("SELECT impact_type, is_related, department_name, year_index, value_raw, "
+                    "value_numeric_million FROM measure_text_headline_financial WHERE measure_text_id = ? "
+                    "ORDER BY impact_type, is_related, department_name, year_index", [t["id"]]):
+            key = f"{f['impact_type']}{' (related)' if f['is_related'] else ''}: {f['department_name']}"
+            fin[key][f"year_{f['year_index']}"] = (_m(f["value_numeric_million"])
+                                                   if f["value_numeric_million"] is not None else f["value_raw"])
+        out["bp2_headline_table_m"] = dict(fin)
+        out["bp2_headline_table_note"] = (f"year_0 is the year before the budget year ({s['edition']}); "
+                                          "'nfp' = not for publication, '..' = under $50,000")
+    else:
+        out["text"] = None
+
+    rel = _q("""SELECT r.relation, r.related_measure_id AS measure_id, r.related_edition AS edition,
+                       r.related_measure_name AS measure_name, s.measure_kind AS kind
+                FROM measure_relations r LEFT JOIN measure_summary s
+                  ON s.measure_id = r.related_measure_id AND s.edition = r.related_edition
+                WHERE r.measure_id = ? AND r.edition = ? ORDER BY s.edition_seq""", [measure_id, s["edition"]])
+    if rel:
+        out["related_measures"] = rel
+
+    impacts = _q("SELECT agency, direction, fiscal_year, amount_m, source_file FROM measure_impacts "
+                 "WHERE measure_id = ? AND edition = ? ORDER BY agency, direction, fiscal_year",
+                 [measure_id, s["edition"]])
+    by_agency = defaultdict(dict)
+    for i in impacts:
+        key = f"{i['agency']} ({i['direction']})"
+        by_agency[key][i["fiscal_year"]] = _m(by_agency[key].get(i["fiscal_year"], 0) + i["amount_m"])
+    if by_agency:
+        out["impacts_m"] = dict(by_agency)
+
+    progs = []
+    if include_programs:
+        progs = _q("SELECT DISTINCT agency, direction, program_number, program_name, program_id, is_departmental, "
+                   "source_file FROM measure_programs WHERE measure_id = ? AND edition = ? "
+                   "ORDER BY agency, program_number", [measure_id, s["edition"]])
+        lines = list(dict.fromkeys(
+            f"{p['agency']}: {p['program_name'] or 'program ' + p['program_number']}"
+            f"{' [' + p['program_id'] + ']' if p['program_id'] else ''}"
+            f"{' (departmental)' if p['is_departmental'] else ''} ({p['direction']})" for p in progs))
+        if lines:
+            out["programs_touched"] = lines[:60]
+            if len(lines) > 60:
+                out["programs_touched_note"] = f"showing 60 of {len(lines)}"
+
+    out["sources"] = _sources([i["source_file"] for i in impacts] + [p["source_file"] for p in progs]
+                              + list(pages), pages)
     return _check_size(out)
 
 
 @mcp.tool(annotations=RO)
-def get_portfolio(portfolio: str, budget_year: str = LATEST_BUDGET_YEAR) -> dict:
-    """Each agency in a portfolio (membership as of budget_year, e.g. '2025-26')
-    with its total expenses by fiscal year ($'000)."""
-    try:
-        p = _call(views.portfolio_profile, portfolio=portfolio, budget_year=budget_year)
-    except ToolError:
-        if portfolio not in _distinct("portfolio"):
-            _not_found("portfolio", portfolio, "portfolio")
-        years = sorted({y for y in _distinct("budget_year")})
-        raise ToolError(
-            f"No data for portfolio {portfolio!r} in budget_year {budget_year!r}. "
-            f"Available budget years: {', '.join(years)}."
-        )
-    return _check_size({
-        "portfolio": p["portfolio"],
-        "budget_year": p["budget_year"],
-        "agencies": {
-            a["agency"]: {r["fiscal_year"]: r["amount_thousands"] for r in a["series"]}
-            for a in p["agencies"]
-        },
-        "note": "values are actuals where available, else the latest estimate; use run_sql for estimate_type detail",
-    })
+def get_measure_lineage(measure_id: str, edition: str | None = None) -> dict:
+    """The chain a measure belongs to, oldest first: the measures it builds
+    on (cited in its Budget Paper write-up -- "builds on the 2023-24 MYEFO
+    measure titled ..."), the measures that build on it, and so on
+    transitively. This is how a program's extensions, top-ups and
+    continuations show up across budgets. Each step has its kind and $m."""
+    s = _summary_row(measure_id, edition)
+    if not s["lineage_id"]:
+        return {"measure": _measure_brief(s), "lineage": [],
+                "note": "No other measure cites this one or is cited by it. Try list_measures with program= "
+                        "or search_measures for related measures without explicit citations."}
+    rows = _q("SELECT * FROM measure_summary WHERE lineage_id = ? ORDER BY edition_seq", [s["lineage_id"]])
+    links = _q(f"""SELECT measure_id, edition, related_measure_id, related_edition FROM measure_relations
+                   WHERE relation = 'builds_on' AND measure_id IN ({','.join('?' * len(rows))})""",
+               [r["measure_id"] for r in rows])
+    cites = defaultdict(list)
+    for li in links:
+        cites[(li["measure_id"], li["edition"])].append(f"{li['related_measure_id']} ({li['related_edition']})")
+    steps = []
+    for r in rows:
+        b = _measure_brief(r)
+        if cites.get((r["measure_id"], r["edition"])):
+            b["builds_on"] = cites[(r["measure_id"], r["edition"])]
+        steps.append(b)
+    return _check_size({"lineage_id": s["lineage_id"], "steps": steps,
+                        "note": "oldest first; payments_* exist from 2017-18 (agency data), bp2_headline_m for "
+                                "every step with a Budget Paper write-up"})
 
 
 # --------------------------------------------------------------------------
 # Read-only SQL
 # --------------------------------------------------------------------------
-
-def _ro_conn():
-    conn = sqlite3.connect(f"file:{DB_PATH}?mode=ro", uri=True, check_same_thread=False)
-    conn.execute("PRAGMA query_only = ON")
-    return conn
-
 
 def _authorizer(action, arg1, arg2, db_name, trigger):
     if action == sqlite3.SQLITE_READ:
@@ -404,19 +811,31 @@ def _authorizer(action, arg1, arg2, db_name, trigger):
 
 @mcp.tool(annotations=RO)
 def describe_schema() -> str:
-    """CREATE TABLE statements (with column comments) for the queryable tables,
-    plus value conventions. Call before run_sql."""
+    """The queryable tables: what each is for, then its columns with role
+    (show = display to people, raw = as the source printed it, key, internal)
+    and meaning. Call before run_sql."""
+    guide = defaultdict(list)
+    for r in _q("SELECT * FROM schema_guide"):
+        guide[r["table_name"]].append(r)
     with _ro_conn() as c:
-        rows = c.execute(
-            f"SELECT sql FROM sqlite_master WHERE type='table' AND name IN ({','.join('?' * len(SQL_TABLES))})",
-            sorted(SQL_TABLES),
-        ).fetchall()
-    return "\n\n".join(r[0] for r in rows) + (
-        "\n\n-- Conventions: amount_thousands is $'000. edition is like '2025-26 Budget' / "
-        "'2024-25 MYEFO'. program_expenses has one row per (edition, agency, program, fiscal_year, "
-        "estimate_type), so the same fiscal year appears in many editions -- filter on edition or "
-        "estimate_type before SUMming. measure_text_headline_financial values are $m."
-    )
+        ddl = dict(c.execute(
+            f"SELECT name, sql FROM sqlite_master WHERE type='table' AND name IN ({','.join('?' * len(SQL_TABLES))})",
+            sorted(SQL_TABLES)).fetchall())
+    order = ["programs", "program_expense_series", "program_estimates", "measure_summary", "measure_relations",
+             "editions", "source_documents", "measure_impacts", "measure_programs", "measure_text",
+             "measure_text_headline_financial", "program_relations", "deflators", "program_expenses"]
+    parts = []
+    for t in order + sorted(set(ddl) - set(order)):
+        if t not in ddl:
+            continue
+        g = guide.get(t, [])
+        desc = next((r["description"] for r in g if r["role"] == "table"), "")
+        cols = "\n".join(f"  {r['column_name']} [{r['role']}]: {r['description']}" for r in g if r["column_name"])
+        parts.append(f"## {t}\n{desc}\n{cols}\n{ddl[t]}".rstrip())
+    return "\n\n".join(parts) + (
+        "\n\n-- Conventions: amount_m is $m; amount_thousands is $'000 as published (raw). edition is like "
+        "'2026-27 Budget' / '2025-26 MYEFO' -- ORDER BY editions.seq (or edition_seq), not the string. "
+        "fiscal_year is like '2025-26'. Join source_file to source_documents for citations.")
 
 
 @mcp.tool(annotations=RO)
