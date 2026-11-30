@@ -311,10 +311,10 @@ word stems (the first five letters of each significant word).
 | `name_variant` | yes | same folded name, same portfolio and agency, sequential | 18 |
 | `moved` | yes | same folded name, different portfolio or agency, sequential | 877 |
 | `moved` (not merged) | no | as above, but the old agency keeps reporting other programs afterwards (so a different agency may have picked up the name) and the amounts don't carry on (< 50% alike over the shared years) | 10 |
-| `renamed` | yes | different name; same agency, outcome number and program number; name similarity ≥ 0.5; the new name starts between just after the old one's first edition and two editions after its last; not concurrent | 47 |
+| `renamed` | yes | different name; same agency, outcome number and program number; the new name starts between just after the old one's first edition and two editions after its last; not concurrent; and either name similarity ≥ 0.5, or the new name starts in the very next edition with amounts ≥ 90% alike over at least two shared years ("Commonwealth Grant Scheme" → "Core Commonwealth Funding for Teaching and Learning in Higher Education", program 2.1, 2024-25: $8,033m then $8,039m) and neither is a catch-all ("Other Administered") | 63 |
 | `concurrent_same_name` | no | same folded name, concurrent: separate programs sharing a name (agencies' shares of the submarine program). Sum them for a combined total. | 10 |
 | `curated_successor` | no | hand-checked in `related_programs.py` (Administrative Appeals Tribunal → Administrative Review Tribunal) | 1 |
-| `candidate_successor` | no | a program ends and another starts nearby in the same agency or portfolio. Scored 0.45 × name similarity + 0.2 × same outcome + 0.15 × same program number + 0.2 × amount continuity; kept if ≥ 0.45 with name similarity ≥ 0.25 (top 3). Also: same name reappearing after a gap. | 77 |
+| `candidate_successor` | no | a program ends and another starts nearby in the same agency or portfolio. Scored 0.45 × name similarity + 0.2 × same outcome + 0.15 × same program number + 0.2 × amount continuity; kept if ≥ 0.45 with name similarity ≥ 0.25 (top 3). Also: same name reappearing after a gap. | 109 |
 
 **Constraints**
 

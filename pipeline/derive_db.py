@@ -357,7 +357,16 @@ def build_programs(con, seq):
                       f"{sim:.2f}; outcome {'same' if same_outcome else 'different'}; program number "
                       f"{'same' if same_number else 'different'}"
                       + (f"; amounts {close:.0%} alike over {n_pairs} shared years" if n_pairs else ""))
-                if same_agency and same_outcome and same_number and sim >= 0.5:
+                # A dissimilar new name is still a rename when everything else
+                # carries straight on: next round, same number, and the same
+                # money ("Commonwealth Grant Scheme" -> "Core Commonwealth
+                # Funding for Teaching and Learning in Higher Education", 2.1,
+                # 2024-25: $8,033m then $8,039m).
+                # Not for a catch-all ("Other Administered"), whose number a
+                # specific program can take over by coincidence.
+                straight_on = (s0 == end + 1 and n_pairs >= 2 and close >= 0.9
+                               and not any(re.match(r"(other|miscellaneous)\b", x["key"][0], re.I) for x in (a, b)))
+                if same_agency and same_outcome and same_number and (sim >= 0.5 or straight_on):
                     cands.append((2, score, (a, b, "renamed", 1, "high", ev)))
                 elif score >= 0.45 and sim >= 0.25:
                     cands.append((1, score, (a, b, "candidate_successor", 0,
