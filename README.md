@@ -49,7 +49,7 @@ mcp_server/              MCP server over programs.db (for Claude and other MCP c
 backend/                 Django + DRF read-only JSON API over programs.db
 frontend/                Svelte + Vite single-page app that consumes the API
 tests/                   pytest suite (test_measures.pdf is a fixture)
-docs/                    KNOWN_GAPS.md (coverage limits — read this), TODO.md
+docs/                    DATA_MODEL.md (schema, derivation, every inference), KNOWN_GAPS.md (coverage limits), TODO.md
 
 data/                    Raw source PDFs/XLSX (~833 MB, git-ignored, local only)
 programs.db              SQLite build artifact (git-ignored)
@@ -127,6 +127,9 @@ See `docs/KNOWN_GAPS.md` for what the built data does and doesn't cover
 (Defence's core programs are missing, agency names drift across years, etc.).
 
 ### Schema: raw vs display columns
+
+Full reference: [`docs/DATA_MODEL.md`](docs/DATA_MODEL.md) -- every table, how it is
+derived from the source documents, and every normalisation and linking rule.
 
 Each build step stores values exactly as the source printed them, in
 `*_raw` columns (`portfolio_raw`, `agency_raw`) and `amount_thousands`
