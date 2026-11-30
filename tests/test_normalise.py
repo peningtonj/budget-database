@@ -186,3 +186,89 @@ def test_outcome_level_departmental_expenses_become_a_program() -> None:
     dept = {r["fiscal_year"]: r["amount_thousands"] for r in recs if r["program_number"] == "1.0"}
     assert dept == {"2025-26": 300, "2026-27": 310, "2027-28": 320, "2028-29": 330}
     assert {r["program_name"] for r in recs if r["program_number"] == "1.0"} == {"Departmental (Outcome 1)"}
+
+
+
+def _recs(rows):
+    lines = []
+    _, _, recs = parse_outcome_sheet(rows, sheet_name="Table 2.1.1", lines_out=lines)
+    return {(r["program_number"], r["fiscal_year"]): r["amount_thousands"] for r in recs}, lines
+
+
+def test_departmental_lines_in_the_summary_fill_the_gap() -> None:
+    # DHDA layout: no "Departmental total" row, departmental lines listed individually.
+    recs, _ = _recs(_sheet(
+        ["Program 1.1: Health Policy"],
+        ["Ordinary annual services", 900, 1000, 1100, 1200],
+        ["Total expenses for Program 1.1", 900, 1000, 1100, 1200],
+        ["Outcome 1 totals by appropriation type"],
+        ["Administered expenses"],
+        ["Ordinary annual services", 900, 1000, 1100, 1200],
+        ["Departmental expenses"],
+        ["Departmental appropriation", 200, 210, 220, 230],
+        ["Expenses not requiring appropriation in the Budget year", 10, 10, 10, 10],
+        ["Total expenses for Outcome 1", 1110, 1220, 1330, 1440],
+        ["Average staffing level (number)", 3333, 3163],
+    ))
+    assert recs[("1.0", "2026-27")] == 220
+
+
+def test_departmental_already_in_programs_is_not_double_counted() -> None:
+    # DEWR layout: the departmental total includes a departmental program's own lines.
+    recs, _ = _recs(_sheet(
+        ["Program 2.1: Skills"],
+        ["Administered expenses"],
+        ["Ordinary annual services", 900, 1000, 1100, 1200],
+        ["Total expenses for Program 2.1", 900, 1000, 1100, 1200],
+        ["Program 2.2: Submarine Program"],
+        ["Departmental expenses"],
+        ["Departmental appropriation", 5, 5, 5, 5],
+        ["Total expenses for Program 2.2", 5, 5, 5, 5],
+        ["Outcome 2 Totals by appropriation type"],
+        ["Departmental total", 305, 315, 325, 335],
+        ["Total expenses for Outcome 1", 1205, 1315, 1425, 1535],
+    ))
+    assert recs[("1.0", "2026-27")] == 310
+
+
+def test_corporate_payments_only_in_the_summary() -> None:
+    # DISR layout: payments to corporate entities left out of programs, added in the summary.
+    recs, lines = _recs(_sheet(
+        ["Program 1.1: Science"],
+        ["Administered expenses"],
+        ["Ordinary annual services", 100, 100, 100, 100],
+        ["Total expenses for Program 1.1", 100, 100, 100, 100],
+        ["Outcome 1 Totals by appropriation type"],
+        ["Administered expenses"],
+        ["Ordinary annual services", 1100, 1100, 1100, 1100],
+        ["Less payments to corporate entities", -1000, -1000, -1000, -1000],
+        ["Payments to corporate entities", 1000, 1000, 1000, 1000],
+        ["Administered Total", 1100, 1100, 1100, 1100],
+        ["Total expenses for Outcome 1", 1100, 1100, 1100, 1100],
+    ))
+    assert recs[("1.CE", "2026-27")] == 1000
+    assert any(ln["appropriation_type"] == "payment_to_corporate_entities" and ln["program_number"] == "1.CE"
+               for ln in lines)
+
+
+def test_programs_without_total_rows_and_outcomes_without_programs() -> None:
+    recs, _ = _recs(_sheet(
+        ["Program 1.1: Support"],
+        ["Administered expenses"],
+        ["Ordinary annual services", 5, 0, 0, 0],
+        ["Administered total", 5, 0, 0, 0],
+        ["Program 1.2: Program support"],
+        ["Departmental expenses"],
+        ["Departmental appropriation", 200, 225, 170, 175],
+        ["Departmental total", 200, 225, 170, 175],
+        ["Total expenses for Outcome 1", 205, 225, 170, 175],
+        ["Average staffing level (number)", 891, 1083],
+    ))
+    assert recs[("1.2", "2026-27")] == 225 and recs[("1.1", "2025-26")] == 5
+    recs, _ = _recs(_sheet(
+        ["Departmental expenses"],
+        ["Departmental appropriation", 290, 288, 291, 295],
+        ["Departmental total", 290, 288, 291, 295],
+        ["Total expenses for Outcome 1", 290, 288, 291, 295],
+    ))
+    assert recs[("1.1", "2026-27")] == 288

@@ -587,6 +587,42 @@ def appropriation_type(text):
     return None
 
 
+def _outcome_summary(rows, cmap):
+    """Departmental and corporate-payment amounts from an outcome's summary
+    block(s) -- the rows between its last program and its outcome total.
+    Some tables have several blocks (DVA: requiring / not requiring an
+    appropriation / total); the last block's figures are taken. Returns
+    {"departmental": {col: $'000}, "corporate": {col: $'000}}."""
+    dept_total, dept_lines, corp, admin_total = None, defaultdict(int), defaultdict(int), None
+    side = None
+    for r in rows:
+        label = next((norm(c) for c in r if c is not None and norm(c)), "")
+        if not label or _FOOTNOTE_ROW_RE.match(label):
+            continue
+        vals = {k: to_amount(r[j]) for j, k in cmap.items() if j < len(r)}
+        has = any(v is not None for v in vals.values())
+        if not has:
+            if re.match(r"^departmental\b", label, re.I):
+                side, dept_total, dept_lines = "departmental", None, defaultdict(int)
+            elif re.match(r"^administered\b", label, re.I):
+                side, corp, admin_total = "administered", defaultdict(int), None
+            continue
+        if re.match(r"^administered\s+total\b", label, re.I):
+            admin_total = {k: v for k, v in vals.items() if v is not None}
+            continue
+        if re.match(r"^departmental\s+total\b", label, re.I):
+            dept_total = {k: v for k, v in vals.items() if v is not None}
+        elif side == "departmental" and not _LINE_TOTAL_RE.search(label):
+            for k, v in vals.items():
+                dept_lines[k] += v or 0
+        elif (side == "administered" and appropriation_type(label) == "payment_to_corporate_entities"
+              and not re.match(r"less\b", label, re.I)):
+            for k, v in vals.items():
+                corp[k] += v or 0
+    return {"departmental": dept_total if dept_total is not None else dict(dept_lines), "corporate": dict(corp),
+            "administered_total": admin_total or {}}
+
+
 def parse_outcome_sheet(rows, sheet_name=None, outcome_names=None, fallback_cmap=None, lines_out=None):
     """Yield program records from one 'Budgeted expenses for Outcome N' sheet.
 
@@ -686,18 +722,21 @@ def parse_outcome_sheet(rows, sheet_name=None, outcome_names=None, fallback_cmap
     programs = {}   # number -> name (from headers)
     explicit_pnums = set()
     outcome_total_row = None
-    summary_departmental_row = None
     cur = None
+    if first_program_idx is None and header_idx is not None:
+        # No program headings at all (Department of the Senate): the outcome
+        # is its one program -- named as earlier editions of these PBS did.
+        cur = f"{outcome_no}.1"
+        programs[cur] = f"Budgeted expenses for Outcome {outcome_no}"
     past_summary_marker = False
     section, side = None, None
     lines, footnotes = [], {}
-    for r in rows:
+    last_program_total_idx = outcome_total_idx = None
+    for i, r in enumerate(rows):
         label = next((norm(c) for c in r if c is not None and norm(c)), "")
         fm = _FOOTNOTE_ROW_RE.match(label)
         if fm and not any(to_amount(c) is not None for c in r[1:]):
             footnotes.setdefault(fm.group(1).lower(), fm.group(2).strip())
-        if past_summary_marker and re.match(r"^departmental\s+total\b", label, re.I):
-            summary_departmental_row = r
         for c in r:
             nc = norm(c)
             if OUTCOME_SUMMARY_MARKER_RE.match(nc):
@@ -706,6 +745,7 @@ def parse_outcome_sheet(rows, sheet_name=None, outcome_names=None, fallback_cmap
             om = OUTCOME_TOTAL_RE.match(nc)
             if om and int(om.group(1)) == outcome_no:
                 outcome_total_row = r
+                outcome_total_idx = i
                 break
             if past_summary_marker:
                 continue
@@ -726,6 +766,7 @@ def parse_outcome_sheet(rows, sheet_name=None, outcome_names=None, fallback_cmap
                 if pnum is None:
                     break
                 explicit_pnums.add(pnum)
+                last_program_total_idx = i
                 name = programs.get(pnum, programs.get(cur, None))
                 for j, (fy, etype) in cmap.items():
                     amt = to_amount(r[j]) if j < len(r) else None
@@ -742,7 +783,8 @@ def parse_outcome_sheet(rows, sheet_name=None, outcome_names=None, fallback_cmap
         else:
             # No marker, header or total in this row: inside a program block
             # it's an expense line (has amounts) or a heading (has none).
-            if cur is None or not cmap or past_summary_marker or not label or cur in explicit_pnums:
+            if (cur is None or not cmap or past_summary_marker or not label or cur in explicit_pnums
+                    or outcome_total_idx is not None):
                 continue
             amounts = {(fy, et): to_amount(r[j]) for j, (fy, et) in cmap.items() if j < len(r)}
             if not any(v is not None for v in amounts.values()):
@@ -777,35 +819,100 @@ def parse_outcome_sheet(rows, sheet_name=None, outcome_names=None, fallback_cmap
                 "amount_thousands": amt,
             })
 
-    # 6. Departmental expenses reported only at outcome level. Some agencies
-    # allocate administered expenses to programs but give their own running
-    # costs only in the outcome's "totals by appropriation type" summary
-    # (DEWR, DAFF, DISR...). When the outcome total exceeds the programs by
-    # exactly that summary's departmental total, in every column, the
-    # difference is recorded as "Departmental (Outcome N)" -- the name the
-    # measure tables already use for an outcome's departmental funding.
-    if cmap and records and outcome_total_row is not None and summary_departmental_row is not None:
+    # 5b. Programs whose blocks end in "Administered total" / "Departmental
+    # total" rather than a program total row (NDIS Quality and Safeguards
+    # Commission): each takes the sum of its lines, provided that makes the
+    # programs add up to the printed outcome total in every year.
+    untotalled = [pn for pn in programs if pn not in explicit_pnums]
+    if cmap and outcome_total_row is not None and untotalled and len(programs) > 1:
+        line_sum = defaultdict(lambda: defaultdict(int))
+        for ln in lines:
+            if ln["program_number"] in untotalled:
+                for k, v in ln["amounts"].items():
+                    line_sum[ln["program_number"]][k] += v or 0
         prog_sum = defaultdict(int)
         for rec in records:
             prog_sum[(rec["fiscal_year"], rec["estimate_type"])] += rec["amount_thousands"]
-        gaps = {}
-        for j, (fy, et) in cmap.items():
+        ok = []
+        for j, k in cmap.items():
             tot = to_amount(outcome_total_row[j]) if j < len(outcome_total_row) else None
-            dep = to_amount(summary_departmental_row[j]) if j < len(summary_departmental_row) else None
-            if tot is None or dep is None:
+            if tot is not None:
+                ok.append(abs(tot - prog_sum[k] - sum(ls.get(k, 0) for ls in line_sum.values())) <= 2 * max(1, len(lines)))
+        if ok and all(ok):
+            for pn, sums in line_sum.items():
+                for (fy, et), v in sums.items():
+                    records.append({"program_number": pn, "program_name": programs[pn], "fiscal_year": fy,
+                                    "estimate_type": et, "amount_thousands": v})
+                explicit_pnums.add(pn)
+
+    # 6. Expenses reported only at outcome level. Some agencies allocate
+    # administered expenses to programs but give their own running costs
+    # (DEWR, DAFF, DHDA, DVA...) or their payments to corporate entities
+    # (DISR: CSIRO, ANSTO...) only in the outcome's summary block(s) below
+    # the programs. Read from the last summary block: the departmental total
+    # (or its departmental lines), less departmental lines already inside
+    # programs; and payments to corporate entities, less those already
+    # inside programs. When those explain the gap between the printed
+    # outcome total and the programs -- in every year whose printed total
+    # is plausible (DHDA's 2026-27 PBS prints 2027-28 Outcome 3 as $464bn,
+    # a duplicated digit) -- they're recorded as "Departmental (Outcome N)"
+    # (N.0, the name the measure tables use) and "Payments to corporate
+    # entities (Outcome N)" (N.CE), using the summary's own amounts.
+    if cmap and records and outcome_total_row is not None and outcome_total_idx is not None:
+        summary = _outcome_summary(rows[(last_program_total_idx or 0) + 1:outcome_total_idx], cmap)
+        in_programs = {"departmental": defaultdict(int), "corporate": defaultdict(int)}
+        for ln in lines:
+            for k, v in ln["amounts"].items():
+                if v is None:
+                    continue
+                if ln["side"] == "departmental":
+                    in_programs["departmental"][k] += v
+                if ln["appropriation_type"] == "payment_to_corporate_entities" and not re.match(r"less\b", ln["line_label"], re.I):
+                    in_programs["corporate"][k] += v
+        admin_total = summary.pop("administered_total")
+        parts = {name: {k: v - in_programs[name].get(k, 0) for k, v in vals.items()}
+                 for name, vals in summary.items() if vals}
+        prog_sum = defaultdict(int)
+        for rec in records:
+            prog_sum[(rec["fiscal_year"], rec["estimate_type"])] += rec["amount_thousands"]
+        if admin_total:
+            # Administered expenses the summary counts but no program total
+            # includes (DVA Outcome 3: a second, untotalled block of program
+            # 3.1's expenses not requiring appropriation).
+            other = {k: v - (prog_sum.get(k, 0) - in_programs["departmental"].get(k, 0))
+                     - parts.get("corporate", {}).get(k, 0) for k, v in admin_total.items()}
+            if any(abs(v) > 2 for v in other.values()):
+                parts["administered"] = other
+        checked = []
+        for j, k in cmap.items():
+            tot = to_amount(outcome_total_row[j]) if j < len(outcome_total_row) else None
+            if tot is None or k not in prog_sum:
                 continue
-            gaps[(fy, et)] = (tot - prog_sum.get((fy, et), 0), dep)
-        if gaps and all(abs(g - d) <= 2 for g, d in gaps.values()) and any(abs(d) > 2 for _, d in gaps.values()):
-            pnum = f"{outcome_no}.0"
-            for (fy, et), (_, dep) in gaps.items():
-                records.append({"program_number": pnum, "program_name": f"Departmental (Outcome {outcome_no})",
-                                "fiscal_year": fy, "estimate_type": et, "amount_thousands": dep,
-                                "outcome_level_departmental": True})
-            lines.append({"program_number": pnum, "line_no": len(lines) + 1,
-                          "line_label": f"Departmental total (Outcome {outcome_no})",
-                          "appropriation_type": "departmental", "side": "departmental",
-                          "section_label": "Outcome totals by appropriation type",
-                          "amounts": {k: d for k, (_, d) in gaps.items()}})
+            expl = sum(p.get(k, 0) for p in parts.values())
+            plausible = 0 <= tot <= 3 * max(1, abs(prog_sum[k]) + abs(expl))
+            if plausible:
+                # Rounding across lines, or the PBS's own small inconsistencies
+                # (DVA's 2029-30 Outcome 1 total is $1.8m off its own lines).
+                checked.append(abs(tot - prog_sum[k] - expl) <= max(2 * max(1, len(lines)), 0.0005 * abs(tot)))
+        if parts and len(checked) >= 2 and all(checked) and any(abs(v) > 2 for p in parts.values() for v in p.values()):
+            labels = {"departmental": (f"{outcome_no}.0", f"Departmental (Outcome {outcome_no})", "departmental",
+                                       "departmental", f"Departmental expenses (Outcome {outcome_no} summary)"),
+                      "corporate": (f"{outcome_no}.CE", f"Payments to corporate entities (Outcome {outcome_no})",
+                                    "payment_to_corporate_entities", "administered",
+                                    f"Payments to corporate entities (Outcome {outcome_no} summary)"),
+                      "administered": (f"{outcome_no}.A", f"Administered, not allocated to programs (Outcome {outcome_no})",
+                                       None, "administered",
+                                       f"Administered expenses not in any program total (Outcome {outcome_no} summary)")}
+            for name, vals in parts.items():
+                if not any(abs(v) > 2 for v in vals.values()):
+                    continue
+                pnum, pname, atype, side_, line_label = labels[name]
+                for (fy, et), v in vals.items():
+                    records.append({"program_number": pnum, "program_name": pname, "fiscal_year": fy,
+                                    "estimate_type": et, "amount_thousands": v, "outcome_level_departmental": True})
+                lines.append({"program_number": pnum, "line_no": len(lines) + 1, "line_label": line_label,
+                              "appropriation_type": atype, "side": side_,
+                              "section_label": "Outcome totals by appropriation type", "amounts": dict(vals)})
 
     if lines_out is not None:
         for ln in lines:

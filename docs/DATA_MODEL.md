@@ -387,9 +387,31 @@ forward figures from the latest edition that reports it. If that isn't
 the latest round, the program may have ended, or continue under another
 name (see its `candidate_successor` links).
 
-### 5.12 Outcome-level departmental expenses
+### 5.12 Expenses reported only at outcome level (`parse_pbs.parse_outcome_sheet`, step 6)
 
-Some agencies (Employment, Agriculture, Industry, Health…) allocate administered expenses to programs but report their own running costs only in the outcome's "totals by appropriation type" summary. When an outcome's printed total exceeds its programs by exactly that summary's departmental total, in every year, the difference becomes a program "Departmental (Outcome N)" (program number `N.0`, the name the measure tables already use). That adds $0.8–4.5bn per Budget; for the 2026-27 Budget it's $4.5bn. Shortfalls that don't reconcile exactly are left alone.
+Some agencies allocate administered expenses to programs but report other expenses only in the outcome's summary block(s) below the programs:
+
+- their own running costs (Employment, Agriculture, Health, DVA…);
+- payments to corporate entities (Industry: CSIRO, ANSTO…, shown as "Less payments to corporate entities" inside programs and added back in the summary);
+- administered expenses in an untotalled block (DVA Outcome 3).
+
+From the last summary block before the outcome total, the parser takes three components:
+
+| Component | Amount | Recorded as |
+|---|---|---|
+| departmental | the "Departmental total" row (or the sum of its departmental lines), less departmental lines already inside programs | "Departmental (Outcome N)", `N.0` (the name the measure tables use) |
+| corporate payments | summary payments to corporate entities, less those already inside programs | "Payments to corporate entities (Outcome N)", `N.CE`; tagged as transfers (§5.14) |
+| other administered | the summary's "Administered total", less administered program amounts and the corporate component | "Administered, not allocated to programs (Outcome N)", `N.A` |
+
+They're added, at the summary's own amounts, only when together they explain the gap between the printed outcome total and the programs:
+
+- in every year whose printed total is plausible (the DHDA 2026-27 PBS prints 2027-28 Outcome 3 as $464bn, a duplicated digit);
+- within the larger of the rounding allowance and 0.05% of the outcome total (DVA's 2029-30 Outcome 1 total is $1.8m off its own lines).
+
+Two other layouts are handled in the same step:
+
+- **Programs whose blocks end in "Administered total" / "Departmental total"** rather than a program total (NDIS Quality and Safeguards Commission) take the sum of their lines, when that makes the outcome add up.
+- **An outcome table with no program headings at all** (Department of the Senate) becomes one program, "Budgeted expenses for Outcome N", as earlier editions named it.
 
 ### 5.13 Expense lines and appropriation types (`parse_pbs.parse_outcome_sheet`)
 
@@ -483,6 +505,33 @@ The Budget's total expenses include the Contingency Reserve: provisions for deci
 MYEFO editions aren't covered, so MYEFO-based figures carry no reserve.
 
 With it, program expenses net of transfers run a steady $15–17bn (about 2%) a year above the Budget's total expenses in the 2026-27 Budget, for 2025-26 to 2029-30. Without it, the gap drifted from +$19bn to −$6bn as the reserve grows. The steady remainder matches items agencies expense under accounting standards that the Budget treats as "other economic flows": DVA's revaluations of its compensation liabilities and the ATO's bad and doubtful debts and remissions ($13–22bn a year). That attribution is inferred from the program names and the reconciliation, not stated in the Budget Papers.
+
+### 5.16 Checking against published totals (`check_totals.py`)
+
+Each PBS/PAES publishes totals on the same basis as our program figures, so the build checks against them (`total_checks`, `entity_reported_totals`):
+
+- **outcome:** the sum of an outcome's programs vs the table's printed "Total expenses for Outcome N", in every year printed;
+- **entity:** the sum of an entity's programs vs its reported total expenses, i.e. departmental (income statement "Total expenses") plus administered (schedule of income and expenses administered on behalf of Government).
+
+Portfolios have no published expense total: Table 1 "Portfolio Resources" is resourcing. Whole of government is on a different basis (§5.15). So neither is checked.
+
+**Statuses**
+
+| Status | Meaning |
+|---|---|
+| `match` | within rounding |
+| `parse_short` / `parse_over` | our programs fall short of / exceed the document's own figure: something to fix |
+| `documents_differ` | our programs equal the printed outcome totals, but those don't add up to the entity's reported total: the PBS's own tables disagree |
+| `source_error` | a printed total that can't be right |
+| `no_outcome_totals` / `no_reported_total` | nothing to compare against |
+
+`EXPLAINED` records known reasons. Defence's program cost summaries net write-down reversals off departmental expenses (a gain in its income statement, $1.03bn in 2026-27). Its administered programs are net of administered revenue (military superannuation contributions, $1.13bn). Its reported total is gross.
+
+**2026-27 Budget results**
+
+- 744 of 748 outcome checks match: one `source_error` (the DHDA typo) and CASA's Outcome 1, $1–14m over in three years.
+- Entity level: no `parse_short`.
+- Agencies that report a total report $958.2bn; our programs for the same agencies sum to $954.5bn. The difference is the `documents_differ` / `no_outcome_totals` cases: Defence $2.15bn, the Future Fund Management Agency $0.78bn, ARENA $0.31bn, Industry $0.23bn, Climate Change $0.23bn…
 
 ## 6. Checking a change
 

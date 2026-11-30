@@ -111,6 +111,7 @@ python3 pipeline/build_agency_aliases.py   # agency_aliases
 python3 pipeline/dedupe_measure_impacts.py # drop measure_impacts rows that restate another agency's own figures
 python3 pipeline/normalise_db.py           # display-ready columns, source_documents
 python3 pipeline/derive_db.py              # programs, estimates by round, best-figure series, measure lineages
+python3 pipeline/check_totals.py           # check programs against each PBS's printed outcome and entity totals
 backend/.venv/bin/python pipeline/build_measure_embeddings.py   # chroma_measures/
 ```
 
