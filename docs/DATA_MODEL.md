@@ -349,6 +349,32 @@ Worked example: "Reducing Australia's greenhouse gas emissions".
 - Seven units join into one program with one figure per year from
   2016-17 to 2029-30.
 
+#### Portfolio today (`derive_db.build_portfolio_now`)
+
+`programs.portfolio_now` is the portfolio each program's work sits in
+today. It lets a portfolio be followed back across machinery-of-government
+changes. In March 2022, Education, Skills and Employment held schools,
+higher education, skills and employment. Today's Education holds only the
+first two.
+
+A program still reported in the latest round keeps its portfolio. A
+ceased program takes the first of these that applies
+(`portfolio_now_basis`):
+
+1. `outcome`: the current portfolio of at least 80% of the money in the
+   other programs of its agency and outcome when it was last reported.
+   For example, DESE's Departmental (Outcome 1) and (Outcome 2) map to
+   Education, and Outcomes 3 and 4 to Employment and Workplace Relations.
+2. `successor`: its successor's (curated, candidate or unmerged move).
+3. `agency`: its agency's portfolio today, or else the dominant portfolio
+   of the agency's other programs at the time.
+4. `unchanged`: its own, if that portfolio still exists.
+5. `portfolio`: where at least 80% of its old portfolio's programs went.
+
+The MCP's `summarise_expenses(portfolio_as='today')` and
+`compare_budget_rounds` group by it. Per-agency items, purchase of
+services and tagged transfers follow the agency's main portfolio today.
+
 ### 5.8 Measure lineages (`derive_db.build_measure_relations`, `_lineages`)
 
 Each phrase italicised in a write-up (`measure_text_related`) is resolved

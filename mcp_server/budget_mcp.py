@@ -185,6 +185,8 @@ def _measure_brief(r):
         out["bp2_headline_m"] = bp2
         if r["bp2_has_nfp"]:
             out["bp2_headline_note"] = "some amounts not for publication (nfp) -- totals are understated"
+    if r.get("portfolio_payments_m") is not None:
+        out["portfolio_payments_m"] = _m(r["portfolio_payments_m"])
     if r["lineage_id"]:
         out["lineage_id"] = r["lineage_id"]
     out["url"] = f"{SITE_URL}/?m={r['measure_id']}"
@@ -263,6 +265,10 @@ mcp = MCPServer(
         "- Totals: summarise_expenses by outcome, agency, portfolio or whole of government, "
         "for any fiscal years: best-available figures (actuals, else latest estimates), the most "
         "recent round's view (basis='latest'), or any one edition's.\n"
+        "- 'What has changed since Budget X' (for a portfolio, agency or the whole budget): "
+        "compare_budget_rounds(since_edition=X, portfolio=...) gives every Budget's estimates, the outcome and "
+        "the programs that moved most in one call; then list_measures(since_edition=..., portfolio=...) for "
+        "the decisions. Prefer these to run_sql.\n"
         "- Measures: list_measures (filter/rank by size, spend vs saving, kind such as extension, "
         "edition, portfolio, agency), search_measures (by topic), get_measure (write-up, agency "
         "breakdown, programs, related measures), get_measure_lineage (the chain of measures that "
@@ -279,8 +285,10 @@ mcp = MCPServer(
         "expenses. Defence's are operating expenses only; most capability acquisition is capital.\n"
         "- '2022-23 MYEFO' is only the February 2023 PAES: there was no MYEFO that year "
         "(October 2022 Budget), so no Budget Paper text, and the PAES covered only 27 agencies.\n"
-        "- Portfolios were renamed/merged in 2022 and 2025; totals by agency or portfolio use the "
-        "names in force that year, so aren't comparable across those boundaries. Compare programs."
+        "- Portfolios were renamed, split and merged in 2022 and 2025. By default totals use the "
+        "portfolio in force that year; pass portfolio_as='today' (compare_budget_rounds does by default) to "
+        "follow today's portfolio back like for like -- e.g. 'Education' without the skills and employment "
+        "work the former DESE held."
     ),
 )
 
@@ -654,6 +662,36 @@ _TRANSFER_TREATMENT = (
     "against the receivers' own expenses -- mention it when it matters to the answer.")
 
 
+_PORTFOLIO_NOW_NOTE = (
+    "portfolio = where each program's work sits today (programs.portfolio_now): ceased programs follow "
+    "the rest of their outcome, their successor or their agency. Purchase-of-services and tagged transfers, "
+    "known only per agency, follow the agency's main portfolio today.")
+
+
+@lru_cache(maxsize=None)
+def _table_columns(table):
+    return [r["name"] for r in _q(f"PRAGMA table_info({table})")]
+
+
+def _with_portfolio_now(table):
+    """`table` as a subquery whose portfolio column is programs.portfolio_now."""
+    cols = ", ".join("coalesce(p.portfolio_now, t.portfolio) AS portfolio" if c == "portfolio" else f"t.{c}"
+                     for c in _table_columns(table))
+    return f"(SELECT {cols} FROM {table} t LEFT JOIN programs p USING (program_id))"
+
+
+@lru_cache(maxsize=None)
+def _agency_portfolio_now():
+    """agency -> the portfolio today of most of its money (for per-agency items)."""
+    best = {}
+    for r in _q("""SELECT e.agency, p.portfolio_now AS pn, sum(abs(e.amount_m)) AS m FROM program_estimates e
+                   JOIN programs p USING (program_id) WHERE p.portfolio_now IS NOT NULL
+                   GROUP BY e.agency, p.portfolio_now"""):
+        if r["agency"] not in best or r["m"] > best[r["agency"]][1]:
+            best[r["agency"]] = (r["pn"], r["m"])
+    return {a: pn for a, (pn, _) in best.items()}
+
+
 def _latest_edition():
     return _q("SELECT edition FROM editions WHERE is_latest = 1")[0]["edition"]
 
@@ -669,6 +707,7 @@ def summarise_expenses(
     transfers: str = "exclude",
     real_terms: bool = False,
     limit: int = 40,
+    portfolio_as: str = "year",
 ) -> dict:
     """Total program expenses ($m) grouped by 'whole_of_government',
     'portfolio', 'agency', 'outcome' or 'program', for one or more fiscal
@@ -684,6 +723,13 @@ def summarise_expenses(
     forward years. Groups use the portfolio, agency and outcome in force
     for each year.
 
+    portfolio_as='today' groups and filters every year by the portfolio
+    each program's work sits in now, following machinery-of-government
+    changes back (portfolio='Education' then covers today's Education
+    programs and the former DESE's school and higher education running
+    costs, not its skills and employment work). Use it whenever a
+    comparison crosses a portfolio rename or split (2022, 2025).
+
     transfers='exclude' (default) leaves out money one Commonwealth entity
     pays another that reports the spending itself, so totals are close to
     the Budget's total expenses; 'include' gives the plain sum of what each
@@ -695,6 +741,8 @@ def summarise_expenses(
         raise ToolError(f"group_by must be one of {', '.join(levels)}")
     if transfers not in ("exclude", "include"):
         raise ToolError("transfers must be 'exclude' or 'include'")
+    if portfolio_as not in ("year", "today"):
+        raise ToolError("portfolio_as must be 'year' or 'today'")
     exclude = transfers == "exclude"
     fys = _fiscal_years(fiscal_years)
     if basis == "latest":
@@ -704,7 +752,10 @@ def summarise_expenses(
     else:
         _check_edition(basis)
         table, where, args = "program_estimates", ["edition = ?"], [basis]
-    _check(portfolio, table, "portfolio", "portfolio")
+    today = portfolio_as == "today"
+    _check(portfolio, "programs" if today else table, "portfolio_now" if today else "portfolio", "portfolio")
+    if today:
+        table = _with_portfolio_now(table)
     filt, fargs = [], []
     if portfolio:
         filt.append("portfolio = ?")
@@ -740,8 +791,15 @@ def summarise_expenses(
         if basis != "best":
             sv_where.append("edition = ?")
             sv_args.append(basis)
+        if today:
+            amap = _agency_portfolio_now()
+            sv_where = [w.replace("portfolio = ?", "agency IN (SELECT value FROM json_each(?))") for w in sv_where]
+            sv_args = [json.dumps([a for a, pn in amap.items() if pn == portfolio]) if a == portfolio
+                       and portfolio else a for a in sv_args]
         for r in _q(f"""SELECT s.agency, s.portfolio, s.fiscal_year, s.amount_m, d.seq FROM service_receipts s
                         JOIN editions d USING (edition) WHERE {' AND '.join(sv_where)}""", sv_args):
+            if today:
+                r["portfolio"] = amap.get(r["agency"], r["portfolio"])
             k = (r["agency"], r["portfolio"], r["fiscal_year"])
             if basis != "best" or r["seq"] >= services.get(k + ("seq",), 0):   # best: latest edition's figure
                 services[k] = r["amount_m"]
@@ -784,6 +842,7 @@ def summarise_expenses(
     limit = max(1, min(limit, 100))
     out = {
         "group_by": group_by, "basis": basis, "units": _units(real_terms), "transfers": transfers,
+        "portfolio_as": portfolio_as,
         "totals_m": {fy: (_m(sum(g.get(fy) or 0 for g in groups.values()))
                           if any(fy in g for g in groups.values()) else None) for fy in fys},
         "groups": {g: groups[g] for g in order[:limit]},
@@ -792,11 +851,16 @@ def summarise_expenses(
     }
     if len(order) > limit:
         out["note"] = f"showing the largest {limit} of {len(order)} groups; totals include all"
+    if today:
+        out["portfolio_as_note"] = _PORTFOLIO_NOW_NOTE
     # What the transfer treatment did, and the largest items, so the caller can judge it.
     tag_edition = basis if basis != "best" else _latest_edition()
     t_where, t_args = ["l.edition = ?", "l.fiscal_year = ?", "l.is_primary = 1", "l.transfer_type IS NOT NULL"], \
         [tag_edition, fys[-1]]
-    if portfolio:
+    if portfolio and today:
+        t_where.append("d.agency IN (SELECT value FROM json_each(?))")
+        t_args.append(json.dumps([a for a, pn in _agency_portfolio_now().items() if pn == portfolio]))
+    elif portfolio:
         t_where.append("d.portfolio = ?")
         t_args.append(portfolio)
     if agency:
@@ -835,6 +899,134 @@ def summarise_expenses(
     out["sources_count"] = len({f for r in rows for f in (r["files"] or "").split(",")})
     out["sources_note"] = "drill down (filters) or use get_program for workbook-level citations"
     return _check_size(out, "fewer fiscal years, a filter, or a smaller limit")
+
+
+def _regroup(groups):
+    """Program groups are keyed 'name [id] (agency)'; join one program's rows across agency and name changes
+    under its latest name."""
+    out, names = {}, {}
+    for label, years in groups.items():
+        m = re.search(r"\[([0-9a-f]{8})\]", label)
+        key = m.group(1) if m else label
+        for fy, v in years.items():
+            out.setdefault(key, {})[fy] = _m((out.get(key, {}).get(fy) or 0) + (v or 0))
+        names.setdefault(key, label)
+    return {names[k] if not re.fullmatch(r"[0-9a-f]{8}", k) else k: v for k, v in out.items()}
+
+
+@mcp.tool(annotations=RO)
+def compare_budget_rounds(
+    since_edition: str,
+    portfolio: str | None = None,
+    agency: str | None = None,
+    outcome_number: int | None = None,
+    group_by: str = "program",
+    fiscal_years: str | None = None,
+    include_myefo: bool = False,
+    portfolio_as: str = "today",
+    transfers: str = "exclude",
+    real_terms: bool = False,
+    limit: int = 25,
+) -> dict:
+    """"What has changed since Budget X" in one call: what each Budget from
+    since_edition (e.g. '2022-23 March Budget') to the latest said for each
+    fiscal year, next to the outcome (actuals, else the latest estimated
+    actual), for a portfolio / agency / outcome or the whole government.
+
+    Returns the rounds' totals by year; plan_vs_outcome, the first round's
+    plan against the outcome over the years it planned that have
+    finished or nearly so; and the groups (group_by: 'program' (default),
+    'agency', 'outcome', 'portfolio' or 'whole_of_government') ranked by
+    how far they moved from that plan, with the latest round's forward
+    years. portfolio_as='today' (default) follows today's portfolio back
+    across renames and splits, so the comparison is like for like.
+
+    MYEFO rounds are left out unless include_myefo: their PAES cover only
+    the agencies with changes, so their totals are partial. Then use
+    list_measures(since_edition=...) for the decisions behind the change,
+    and get_program_estimate_history for one program's rounds."""
+    _check_edition(since_edition)
+    eds = _q("SELECT edition, seq, kind, budget_year FROM editions ORDER BY seq")
+    start = next(e for e in eds if e["edition"] == since_edition)
+    rounds = [e for e in eds if e["seq"] >= start["seq"] and (include_myefo or e["kind"] == "Budget")]
+    if start not in rounds:
+        rounds.insert(0, start)
+    by0 = int(start["budget_year"][:4])
+    fys = _fiscal_years(fiscal_years or f"{by0 - 1}-{str(by0)[2:]}:{by0 + 7}-{str(by0 + 8)[2:]}")
+    common = dict(fiscal_years=fys, portfolio=portfolio, agency=agency, outcome_number=outcome_number,
+                  transfers=transfers, real_terms=real_terms, limit=100, portfolio_as=portfolio_as)
+
+    def run(basis, gb):
+        try:
+            return summarise_expenses(group_by=gb, basis=basis, **common)
+        except ToolError:
+            return None
+
+    by_round = {}
+    for e in rounds:
+        r = run(e["edition"], "whole_of_government")
+        if r:
+            by_round[e["edition"]] = {fy: v for fy, v in r["totals_m"].items() if v is not None}
+    best = run("best", "whole_of_government")
+    if not best or not by_round:
+        raise ToolError("Nothing matches. Check the portfolio/agency name (see summarise_expenses) and years.")
+    outcome = {fy: v for fy, v in best["totals_m"].items() if v is not None}
+    kind = best["basis_by_fiscal_year"]
+    latest = rounds[-1]["edition"]
+    # The first round's own planned years: from its budget year until the outcome is no longer an actual
+    # or the latest round's estimated actual.
+    first = by_round.get(since_edition, {})
+    latest_by = int(rounds[-1]["budget_year"][:4])
+    done = [fy for fy in fys if fy >= start["budget_year"] and fy in first and fy in outcome
+            and int(fy[:4]) < latest_by]
+    out = {
+        "scope": {k: v for k, v in dict(portfolio=portfolio, agency=agency, outcome_number=outcome_number).items()
+                  if v is not None} or "whole of government",
+        "units": _units(real_terms), "portfolio_as": portfolio_as, "transfers": transfers,
+        "rounds": by_round,
+        "outcome": {fy: {"amount_m": v, "basis": (f"estimated actual ({latest})" if int(fy[:4]) == latest_by - 1
+                                                   and rounds[-1]["kind"] == "Budget" else kind.get(fy))}
+                    for fy, v in outcome.items() if int(fy[:4]) < latest_by},
+    }
+    if done:
+        plan, got = sum(first[fy] for fy in done), sum(outcome[fy] for fy in done)
+        out["plan_vs_outcome"] = {
+            "years": f"{done[0]} to {done[-1]}", "plan_m": _m(plan), "outcome_m": _m(got),
+            "change_m": _m(got - plan), "change_pct": round(100 * (got - plan) / plan, 1) if plan else None,
+            "by_year": {fy: {"plan_m": first[fy], "outcome_m": outcome[fy], "change_m": _m(outcome[fy] - first[fy])}
+                        for fy in done},
+        }
+    if group_by != "whole_of_government":
+        g0, gb, gl = run(since_edition, group_by), run("best", group_by), run(latest, group_by)
+        g0, gb, gl = (_regroup(x["groups"]) if x else {} for x in (g0, gb, gl))
+        fwd = [fy for fy in fys if int(fy[:4]) >= latest_by]
+        if group_by == "program":
+            names = {r["program_id"]: (r["program_name"], r["agency"]) for r in _q(
+                f"SELECT program_id, program_name, agency FROM programs WHERE program_id IN "
+                f"({','.join('?' * len(set(g0) | set(gb) | set(gl)))})", list(set(g0) | set(gb) | set(gl)))}
+        rows = []
+        for g in set(g0) | set(gb) | set(gl):
+            plan = sum((g0.get(g) or {}).get(fy) or 0 for fy in done)
+            got = sum((gb.get(g) or {}).get(fy) or 0 for fy in done)
+            label = f"{names[g][0]} [{g}] ({names[g][1]})" if group_by == "program" and g in names else g
+            rows.append({"group": label, "plan_m": _m(plan), "outcome_m": _m(got), "change_m": _m(got - plan),
+                         f"latest_{fwd[0]}_to_{fwd[-1]}_m" if fwd else "latest_m":
+                             {fy: (gl.get(g) or {}).get(fy) for fy in fwd if (gl.get(g) or {}).get(fy) is not None}})
+        rows.sort(key=lambda r: -abs(r["change_m"] or 0))
+        limit = max(1, min(limit, 60))
+        out["groups"] = rows[:limit]
+        if len(rows) > limit:
+            out["groups_note"] = f"largest {limit} of {len(rows)} groups by change; the totals include all"
+        out["groups_note_names"] = ("a group absent from one side is new or ceased (or renamed into a weaker "
+                                    "link -- see get_program's related_programs)")
+    out["how_to_read"] = (
+        f"rounds: each Budget's figures by year -- its first year is that round's estimated actual for the year "
+        f"then ending. outcome: actuals where reported, else the {latest}'s estimated actual. plan_vs_outcome "
+        f"sums {since_edition}'s plan over the years since finished. Nominal unless real_terms. One-off "
+        f"accounting items (e.g. a loan write-down) show as a jump in one program and year; mention them.")
+    if portfolio_as == "today":
+        out["portfolio_as_note"] = _PORTFOLIO_NOW_NOTE
+    return _check_size(out, "group_by='agency' or a smaller limit, or narrower fiscal_years")
 
 
 @mcp.tool(annotations=RO)
@@ -916,6 +1108,7 @@ def list_measures(
     sort: str = "size",
     limit: int = 20,
     offset: int = 0,
+    since_edition: str | None = None,
 ) -> dict:
     """Filter and rank measures using their agency-level figures ($m, PBS
     Table 1.2), or Budget Paper headline totals for measures without those.
@@ -928,7 +1121,9 @@ def list_measures(
     deferral | reversal | new_or_other.
     program: a program_id or name -- measures that touched it.
     sort: 'size' (largest gross effect), 'spend', 'saving', 'net',
-    'receipts', 'newest'. min_size_m applies to the side kind selects."""
+    'receipts', 'newest'. min_size_m applies to the side kind selects.
+    since_edition: measures from that round on (e.g. '2022-23 October
+    Budget'); edition: one round only."""
     kinds = {
         "any": "1", "spend": "payments_net_m > 0", "saving": "payments_net_m < 0",
         "mixed": "payments_spend_m > 0 AND payments_saving_m < 0", "receipt": "receipts_net_m != 0",
@@ -956,6 +1151,10 @@ def list_measures(
     if edition:
         where.append("edition = ?")
         args.append(edition)
+    if since_edition:
+        _check_edition(since_edition)
+        where.append("edition_seq >= (SELECT seq FROM editions WHERE edition = ?)")
+        args.append(since_edition)
     if portfolio:
         where.append("(' | ' || portfolios || ' | ') LIKE ?")
         args.append(f"% | {portfolio} | %")
@@ -974,8 +1173,19 @@ def list_measures(
         }.get(kind, f"{size} >= ?"))
         args.append(min_size_m)
     limit = max(1, min(limit, 50))
-    rows = _q(f"SELECT * FROM measure_summary s WHERE {' AND '.join(where)} "
-              f"ORDER BY {sorts[sort]} DESC, edition_seq DESC LIMIT ? OFFSET ?", args + [limit + 1, offset])
+    share, sargs, order = "", [], sorts[sort]
+    if portfolio:
+        # The portfolio's own share, and rank by it: a cross-portfolio measure (NDIS savings) shouldn't top
+        # a portfolio's list on other portfolios' money.
+        share = (", (SELECT sum(i.amount_m) FROM measure_impacts i WHERE i.measure_id = s.measure_id AND "
+                 "i.edition = s.edition AND i.direction = 'payment' AND i.portfolio = ?) AS portfolio_payments_m")
+        sargs = [portfolio]
+        if sort in ("size", "net"):
+            order = f"coalesce(abs(portfolio_payments_m), -1) DESC, {order}"
+        elif sort in ("spend", "saving"):
+            order = f"{'' if sort == 'spend' else '-'}coalesce(portfolio_payments_m, 0) DESC, {order}"
+    rows = _q(f"SELECT s.*{share} FROM measure_summary s WHERE {' AND '.join(where)} "
+              f"ORDER BY {order} DESC, edition_seq DESC LIMIT ? OFFSET ?", sargs + args + [limit + 1, offset])
     more = len(rows) > limit
     rows = rows[:limit]
     if not rows and offset == 0:
@@ -983,8 +1193,9 @@ def list_measures(
     return _check_size({
         "measures": [_measure_brief(r) for r in rows],
         "next_offset": offset + limit if more else None,
-        "note": "payments_* are agency-level PBS figures summed over the measure's years; bp2_headline_m is "
-                "the Budget Paper's own table. kind is keyword-based. get_measure has the breakdown and sources.",
+        "note": "payments_* are agency-level PBS figures summed over the measure's years (all portfolios; "
+                "portfolio_payments_m is the filtered portfolio's own share, and ranks the list); "
+                "bp2_headline_m is the Budget Paper's own table. kind is keyword-based. get_measure has the breakdown and sources.",
     })
 
 

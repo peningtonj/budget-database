@@ -7,7 +7,9 @@ import os
 from build_db import clean_agency
 from normalise_db import _NOT_AN_AGENCY_RE, _is_abbrev, _key
 from rename_source_files import _paper_name, _workbook_name
-from derive_db import _overlap_kind, fold, name_similarity
+import sqlite3
+
+from derive_db import _overlap_kind, build_portfolio_now, fold, name_similarity
 from series import stitch_series
 
 
@@ -327,3 +329,28 @@ def test_bare_portfolio_names_take_the_name_in_force() -> None:
     assert portfolio_in_force("Health", "2025-26 MYEFO") == "Health, Disability and Ageing"
     assert portfolio_in_force("Industry", "2022-23 March Budget") == "Industry, Science, Energy and Resources"
     assert portfolio_in_force("Education", "2024-25 Budget") == "Education"
+
+
+def test_ceased_programs_follow_their_outcome_to_todays_portfolio() -> None:
+    con = sqlite3.connect(":memory:")
+    con.executescript("""
+    CREATE TABLE programs (program_id TEXT, portfolio TEXT, last_edition TEXT);
+    CREATE TABLE program_estimates (program_id TEXT, edition TEXT, agency TEXT, outcome_number INT,
+                                    portfolio TEXT, amount_m REAL);
+    CREATE TABLE program_links (program_id TEXT, other_program_id TEXT, link_type TEXT, merged INT);
+    INSERT INTO programs VALUES ('ccs', 'Education', 'B'), ('skills', 'Employment', 'B'),
+        ('dese1', 'ESE', 'A'), ('dese3', 'ESE', 'A'), ('old', 'Gone', 'A'), ('lone', 'ESE', 'A');
+    INSERT INTO program_estimates VALUES
+        ('ccs', 'A', 'DESE', 1, 'ESE', 9000), ('dese1', 'A', 'DESE', 1, 'ESE', 300),
+        ('skills', 'A', 'DESE', 3, 'ESE', 4000), ('dese3', 'A', 'DESE', 3, 'ESE', 200),
+        ('old', 'A', 'Gone Agency', 1, 'Gone', 50), ('lone', 'A', 'Tiny Agency', 1, 'ESE', 5),
+        ('ccs', 'B', 'DoE', 1, 'Education', 10000), ('skills', 'B', 'DEWR', 2, 'Employment', 4500);
+    INSERT INTO program_links VALUES ('old', 'skills', 'candidate_successor', 0);
+    """)
+    basis, unplaced = build_portfolio_now(con, {"A": 1, "B": 2})
+    now = dict(con.execute("SELECT program_id, portfolio_now || '/' || portfolio_now_basis FROM programs"))
+    assert now["ccs"] == "Education/current"
+    assert now["dese1"] == "Education/outcome"
+    assert now["dese3"] == "Employment/outcome"
+    assert now["old"] == "Employment/successor"
+    assert now["lone"] is None and unplaced == 1   # its portfolio split evenly: not guessed

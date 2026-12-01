@@ -497,6 +497,94 @@ def build_programs(con, seq):
     return Counter(t for _, _, t, *_ in links), Counter(r[12] for r in out)
 
 
+def build_portfolio_now(con, seq):
+    """programs.portfolio_now: the portfolio each program's work sits in
+    today, so a portfolio can be followed back across machinery-of-
+    government changes (DESE's Outcome 1 and 2 running costs belong to
+    today's Education, its Outcome 3 and 4 to Employment and Workplace
+    Relations). A program still reported in the latest round keeps its
+    portfolio. A ceased one takes, in order, the dominant current
+    portfolio of the other programs in its agency and outcome when it was
+    last reported (>= 80% of their money), its successor's, its agency's
+    today (else the dominant one of its agency's other programs then),
+    its own if that portfolio still exists, or where most of its old
+    portfolio's programs went (>= 80%); otherwise none."""
+    latest = max(seq, key=seq.get)
+    progs = {r[0]: {"portfolio": r[1], "last": r[2]} for r in
+             con.execute("SELECT program_id, portfolio, last_edition FROM programs")}
+    rows = con.execute("""SELECT program_id, agency, outcome_number, sum(abs(amount_m)) FROM program_estimates
+                          WHERE edition = (SELECT last_edition FROM programs p WHERE p.program_id =
+                                           program_estimates.program_id)
+                          GROUP BY program_id, agency, outcome_number""").fetchall()
+    where = {}
+    for pid, ag, onum, m in rows:
+        if pid not in where or m > where[pid][2]:
+            where[pid] = (ag, onum, m)
+    # Who sat beside a ceased program when it was last reported.
+    beside = defaultdict(lambda: defaultdict(float))   # (edition, agency, outcome|None) -> pid -> $m
+    for pid, ed, ag, onum, m in con.execute(
+            """SELECT program_id, edition, agency, outcome_number, sum(abs(amount_m)) FROM program_estimates
+               WHERE edition IN (SELECT DISTINCT last_edition FROM programs) GROUP BY 1, 2, 3, 4"""):
+        beside[(ed, ag, onum)][pid] += m
+        beside[(ed, ag, None)][pid] += m
+    successors = defaultdict(list)
+    for a, b in con.execute("""SELECT program_id, other_program_id FROM program_links WHERE merged = 0
+                               AND link_type IN ('curated_successor', 'candidate_successor', 'moved')"""):
+        if a != b:
+            successors[a].append(b)
+    live = {p for (p,) in con.execute("SELECT DISTINCT portfolio FROM program_estimates WHERE edition = ?",
+                                      (latest,))}
+    now = {pid: (p["portfolio"], "current") for pid, p in progs.items() if p["last"] == latest}
+    agency_now = dict(con.execute("""SELECT agency, portfolio FROM program_estimates WHERE edition = ?
+                                     GROUP BY agency, portfolio ORDER BY sum(abs(amount_m))""",
+                                  (latest,)).fetchall())
+
+    def dominant(pid, key):
+        tally = defaultdict(float)
+        for other, m in beside.get(key, {}).items():
+            if other != pid and other in now:
+                tally[now[other][0]] += m
+        total = sum(tally.values())
+        if total:
+            port, m = max(tally.items(), key=lambda kv: kv[1])
+            if m >= 0.8 * total:
+                return port
+        return None
+
+    for _ in range(5):   # a successor or neighbour may itself be resolved in an earlier pass
+        changed = False
+        for pid, p in progs.items():
+            if pid in now or pid not in where:
+                continue
+            ag, onum, _m = where[pid]
+            port = dominant(pid, (p["last"], ag, onum))
+            basis = "outcome"
+            if not port:
+                port = next((now[s][0] for s in successors[pid] if s in now), None)
+                basis = "successor"
+            if not port:
+                port = agency_now.get(ag) or dominant(pid, (p["last"], ag, None))
+                basis = "agency"
+            if not port and p["portfolio"] in live:
+                port, basis = p["portfolio"], "unchanged"
+            if not port:
+                tally = Counter(now[o][0] for o, q in progs.items() if o in now and q["portfolio"] == p["portfolio"])
+                if tally and tally.most_common(1)[0][1] >= 0.8 * sum(tally.values()):
+                    port, basis = tally.most_common(1)[0][0], "portfolio"
+            if port:
+                now[pid] = (port, basis)
+                changed = True
+        if not changed:
+            break
+    cols = {c[1] for c in con.execute("PRAGMA table_info(programs)")}
+    for c in ("portfolio_now", "portfolio_now_basis"):
+        if c not in cols:
+            con.execute(f"ALTER TABLE programs ADD COLUMN {c} TEXT")
+    con.executemany("UPDATE programs SET portfolio_now = ?, portfolio_now_basis = ? WHERE program_id = ?",
+                    [(port, basis, pid) for pid, (port, basis) in now.items()])
+    return Counter(b for _, b in now.values()), len(progs) - len(now)
+
+
 # ---------------------------------------------------------------------------
 # program figures
 
@@ -879,6 +967,13 @@ GUIDE = {
         "program_name": (SHOW, "Most recent name."),
         "name_variants": (SHOW, "Every name it was published under."),
         "combined_from": (SHOW, "Why several published programs were combined into this one."),
+        "portfolio_now": (SHOW, "The portfolio this program's work sits in today -- group or filter by it to "
+                                "follow a portfolio back across machinery-of-government changes (e.g. today's "
+                                "Education, without the skills and employment work it held until 2022)."),
+        "portfolio_now_basis": (SHOW, "current (still reported), outcome (ceased; the rest of its outcome "
+                                      "now sits there), successor, agency, unchanged (its portfolio "
+                                      "still exists) or portfolio (where most of its old portfolio went). "
+                                      "NULL = not placed."),
     }),
     "program_units": ("Each program stream exactly as published -- (program_name, portfolio, agency) -- with "
                       "the editions that report it. A program is one or more units.", {}),
@@ -1042,6 +1137,7 @@ def main():
     build_deflators(con)
     link_types, combined = build_programs(con, seq)
     n_est, n_series = build_program_figures(con, seq)
+    now_basis, n_unplaced = build_portfolio_now(con, seq)
     n_links = build_measure_relations(con, seq)
     kinds, n_in_lineage = build_measure_summary(con, seq)
     build_schema_guide(con)
@@ -1053,6 +1149,7 @@ def main():
     print(f"  by (type, method, excluded): {transfer_stats}")
     print(f"programs               : {sum(combined.values()):,} ({dict(combined)})")
     print(f"program_links          : {dict(link_types)}")
+    print(f"portfolio_now          : {dict(now_basis)}; {n_unplaced} not placed")
     print(f"program_estimates      : {n_est:,} rows")
     print(f"program_expense_series : {n_series:,} rows")
     unassigned = con.execute("SELECT count(*) FROM measure_programs WHERE program_name IS NOT NULL "
